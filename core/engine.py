@@ -986,8 +986,8 @@ class MemoryEngine:
         for e in memory:
             if e.get("id") == eid:
                 tags = [t for t in (e.get("tags") or []) if t != "pinned"]
-                if pinned:
-                    tags.append("pinned")
+                if pinned:   # a pinned entry must be visible, so it leaves the archive
+                    tags = [t for t in tags if t != "archived"] + ["pinned"]
                 e["tags"] = tags
         self.storage.write(MEMORY_FILE, memory)
         self._log("pin" if pinned else "unpin", [eid], "pinned" if pinned else "unpinned")

@@ -171,6 +171,13 @@ class TestFileRecall:
 # ── 2. rules by topic ─────────────────────────────────────────────────────────
 
 class TestRuleScope:
+    def test_pinning_takes_an_entry_out_of_the_archive(self, tmp_path):
+        eng = MemoryEngine(tmp_path / "s")
+        eid = eng.add_memory({"type": "note", "description": "answer in Ukrainian", "tags": ["archived"]})["entry"]["id"]
+        assert "### Rules" not in _build_summary(eng.list_memory(), [], "p")
+        eng.set_pinned(eid)
+        assert "answer in Ukrainian" in _build_summary(eng.list_memory(), [], "p").split("### Rules")[1]
+
     def test_scope_is_derived_or_stored(self):
         assert rules.scope_of({"type": "rule"}) == "always"
         assert rules.scope_of({"type": "rule", "files": ["a.py"]}) == "topic"
