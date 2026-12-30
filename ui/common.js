@@ -19,6 +19,15 @@ export const isArchived = e => (e.tags || []).includes('archived');
 export const isLive = e => (e.status === 'active' || e.status === 'conflict') && !isArchived(e);
 export const shortFile = f => String(f || '').replace(/\\/g, '/').split('/').slice(-2).join('/');
 
+const spin = '<i class="spin"></i>';
+/** The line under a title that says where the text comes from. */
+export const translationNote = state => (state ? `<div class="tr-note">${{
+  busy: () => `${spin}${t('tr.busy')}`,
+  done: () => `${t('tr.done')} <button class="link" data-tr="original">${t('tr.showOriginal')}</button>`,
+  original: () => `${t('tr.original')} <button class="link" data-tr="translated">${t('tr.showTranslated')}</button>`,
+  failed: () => `${esc(state.error)} <button class="link" data-tr="retry">${t('tr.retry')}</button>`,
+}[state.name]()}</div>` : '');
+
 export const typeMark = type =>
   `<span class="type"><i class="dot t-${typeKey(type)}"></i>${esc(typeName(type))}</span>`;
 

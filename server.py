@@ -54,6 +54,7 @@ for _s in (sys.stdout, sys.stderr):
 UI_DIR = ROOT / "ui"
 DATA_DIR = ROOT / "data"
 
+from core import translate  # noqa: E402
 from core.decay import MIN_CONFIDENCE  # noqa: E402
 from core.engine import MemoryEngine  # noqa: E402
 from core.storage import has_store, store_entry_count, tail_events  # noqa: E402
@@ -381,6 +382,8 @@ class MemoryHandler(BaseHTTPRequestHandler):
                     self._api_file_summary(project, self._qs1(qs, "file", ""))
                 elif path == "/api/graph":
                     self._api_graph(project)
+                elif path == "/api/translations":
+                    self._api_translations(project, self._qs1(qs, "lang", ""))
                 elif len(seg) == 3 and seg[1] == "suggest_links":
                     self._api_suggest_links(seg[2], project)
                 else:
@@ -391,6 +394,8 @@ class MemoryHandler(BaseHTTPRequestHandler):
                     self._api_add_entry(project, body)
                 elif len(seg) == 4 and seg[1] == "conflicts" and seg[3] == "resolve":
                     self._api_resolve_conflict(seg[2], project, body)
+                elif path == "/api/translate":
+                    self._api_translate(project, body)
                 elif path == "/api/ops/decay":
                     self._api_op_decay(project, body)
                 elif path == "/api/ops/deduplicate":
@@ -506,10 +511,35 @@ class MemoryHandler(BaseHTTPRequestHandler):
             eng.heal_orphaned_conflict_entries()   # the entry that stays becomes active again
         self._json(result)
 
+    # Translations are asked for by entry id, never by text: a page of another
+    # site that reaches this server cannot make the agent work on its own texts.
+    def _api_translations(self, project, lang: str):
+        if lang not in translate.LANGUAGES:
+            self._error("Unknown language", 400)
+            return
+        entries = _engine(project)._read_memory()
+        known = translate.Translator(DATA_DIR / "translations.db").known(
+            (t for e in entries for t in translate.entry_texts(e)), lang)
+        views = {e["id"]: translate.entry_view(e, known) for e in entries if e.get("id")}
+        self._json({i: v for i, v in views.items() if v})
+
+    def _api_translate(self, project, body: dict):
+        lang, ids = body.get("lang"), body.get("ids")
+        if lang not in translate.LANGUAGES or not isinstance(ids, list) or not 0 < len(ids) <= 10:
+            self._error("lang and 1 to 10 ids expected", 400)
+            return
+        entries = [e for e in _engine(project)._read_memory() if e.get("id") in ids]
+        try:
+            known = translate.Translator(DATA_DIR / "translations.db").translate(
+                (t for e in entries for t in translate.entry_texts(e)), lang)
+        except translate.TranslateError as exc:
+            self._error(str(exc), 503)
+            return
+        self._json({e["id"]: translate.entry_view(e, known) for e in entries})
+
     def _api_stats(self, project):
         eng = _engine(project)
         memory = eng._read_memory()
-        conflicts = eng._read_conflicts()
 
         by_type: dict = {}
         by_status: dict = {}
@@ -557,7 +587,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
 
         top_files = sorted(file_counts.items(), key=lambda x: -x[1])[:10]
         top_tags  = sorted(tag_counts.items(),  key=lambda x: -x[1])[:15]
-        open_conflicts = len([c for c in conflicts if c.get("status") != "resolved"])
+        open_conflicts = len(eng.list_conflicts())     # the same pairs as on the Conflicts page
         linked = sum(
             1 for e in memory
             if (e.get("depends_on") or e.get("required_by"))

@@ -10,6 +10,7 @@ import { showGraph }       from './graph.js';
 import { showConflicts }   from './conflicts.js';
 import { showLog }         from './log.js';
 import { showMaintenance } from './maintenance.js';
+import { loadTranslations } from './translate.js';
 
 const PAGES = {
   dashboard: showDashboard, entries: showEntries, files: showFiles, graph: showGraph,
@@ -31,6 +32,7 @@ async function call(method, endpoint, params = {}, body) {
   return data;
 }
 export const API = {
+  hasProject: () => !!State.project,
   get:   (endpoint, params) => call('GET', endpoint, params),
   post:  (endpoint, body)   => call('POST', endpoint, {}, body),
   patch: (endpoint, body)   => call('PATCH', endpoint, {}, body),
@@ -84,13 +86,14 @@ async function start() {
   translatePage();
   initTooltip();
   await loadProjects(project).catch(fail);
+  await loadTranslations().catch(fail);
 
   $('tabNav').onclick = e => { const b = e.target.closest('button'); if (b) go(b.dataset.tab); };
-  $('projectSelect').onchange = e => { State.project = e.target.value; go(State.tab); refreshBadge(); };
-  $('refreshBtn').onclick = () => { go(State.tab); refreshBadge(); };
-  $('langSwitch').onclick = e => {
+  $('projectSelect').onchange = async e => { State.project = e.target.value; await loadTranslations().catch(fail); go(State.tab); refreshBadge(); };
+  $('refreshBtn').onclick = async () => { await loadTranslations().catch(fail); go(State.tab); refreshBadge(); };
+  $('langSwitch').onclick = async e => {
     const b = e.target.closest('button');
-    if (b) { setLanguage(b.dataset.lang); translatePage(); go(State.tab); }
+    if (b) { setLanguage(b.dataset.lang); translatePage(); await loadTranslations().catch(fail); go(State.tab); }
   };
   go(tab || 'dashboard');
   refreshBadge();

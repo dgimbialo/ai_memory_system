@@ -3,6 +3,7 @@
  */
 import { API, go } from './app.js';
 import { t, tn } from './translations.js';
+import { local } from './translate.js';
 import { $, esc, num, typeMark, statusMark, trust, isLive, ago } from './common.js';
 
 let files = [], open = null;
@@ -18,7 +19,7 @@ function render() {
     <h3><code>${esc(f.name)}</code></h3>
     <p class="muted small">${num(f.entries.length)} ${tn('n.entries', f.entries.length)}</p>
     ${f.entries.map(e => `<button class="row" data-id="${esc(e.id)}"><span class="grow">
-      <span>${esc(e.description)}</span><br><span class="head" style="margin-top:3px">${typeMark(e.type)}${statusMark(e)}${trust(e.confidence)}<span>${ago(e.timestamp)}</span></span></span></button>`).join('')}`;
+      <span>${esc(local(e).description)}</span><br><span class="head" style="margin-top:3px">${typeMark(e.type)}${statusMark(e)}${trust(e.confidence)}<span>${ago(e.timestamp)}</span></span></span></button>`).join('')}`;
 }
 
 export async function showFiles(want) {

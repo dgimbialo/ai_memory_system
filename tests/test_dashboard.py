@@ -111,6 +111,13 @@ class TestActions:
         assert call("GET", "entry/bbbb00000002")["status"] == "superseded"
         assert call("GET", "conflicts") == []
 
+    def test_badge_counts_what_the_page_shows(self, web):
+        call, folder = web
+        st = Storage(folder)
+        st.write("memory.json", [_entry("aaaa00000001", status="conflict"), _entry("bbbb00000002", status="superseded")])
+        st.write("conflicts.json", [{"id": "c1", "entry_a": "aaaa00000001", "entry_b": "bbbb00000002", "reason": "r"}])
+        assert call("GET", "stats")["open_conflicts"] == len(call("GET", "conflicts")) == 0
+
     def test_settings_without_effect_are_gone(self, web):
         with pytest.raises(urllib.error.HTTPError) as err:
             web[0]("GET", "settings")

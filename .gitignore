@@ -56,6 +56,7 @@ tests/test_decay.py
 # SQLite stores, snapshots, embedding cache and daemon state (runtime data)
 data/memory.db*
 data/embeddings.db*
+data/translations.db*
 data/.snapshots/
 data/legacy_json/
 data/daemon.json

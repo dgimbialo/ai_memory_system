@@ -3,6 +3,7 @@
  */
 import { API, go, fail } from './app.js';
 import { t, tn } from './translations.js';
+import { local } from './translate.js';
 import { $, TYPES, esc, num, pct, compact, typeMark, typeName, isLive, shortFile, ago } from './common.js';
 
 const CHANNELS = ['session', 'prompt', 'file', 'query', 'get'];
@@ -55,7 +56,7 @@ function latest(live) {
   return `<div class="card"><div class="card-head"><h2>${t('home.latest')}</h2>
       <button class="link" data-go="entries">${t('home.all')}</button></div>
     ${live.slice(0, 9).map(e => `<button class="row" data-entry="${esc(e.id)}">
-      ${typeMark(e.type)}<span class="text">${esc(e.description)}</span><span class="when">${ago(e.timestamp)}</span></button>`).join('') || none()}
+      ${typeMark(e.type)}<span class="text">${esc(local(e).description)}</span><span class="when">${ago(e.timestamp)}</span></button>`).join('') || none()}
   </div>`;
 }
 
@@ -122,7 +123,7 @@ function details(use) {
       <td>${rated ? pct(c.used_share) : '-'}</td><td>${c.measured ? num(c.tokens) : '-'}</td></tr>`;
   };
   const list = (key, rows, val) => `<div><div class="sub-head">${t(key)}</div>${rows.slice(0, 6).map(x =>
-    `<button class="row" data-entry="${esc(x.id)}"><span class="text">${esc(x.description)}</span><span class="when">${val(x)}</span></button>`).join('') || none()}</div>`;
+    `<button class="row" data-entry="${esc(x.id)}"><span class="text">${esc(local(x).description)}</span><span class="when">${val(x)}</span></button>`).join('') || none()}</div>`;
   return `<details class="card" id="homeDetails"><summary>${t('home.details')}</summary>
     <div class="scroll"><table><tr>${['channel', 'times', 'shown', 'used', 'touched', 'share', 'tokens'].map(k => `<th>${t(`use.${k}`)}</th>`).join('')}</tr>
       ${CHANNELS.map(row).join('')}</table></div>

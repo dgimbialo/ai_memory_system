@@ -192,6 +192,8 @@ The server listens on `127.0.0.1` only. English and Ukrainian can be switched in
 
 **Turned out useful** on the overview means: the entry was opened, confirmed or corrected, or its file was edited, within a day after it was shown. The details at the bottom of the page split this by the place where the memory was shown, with the cost in tokens, and list the entries that are shown often and never used.
 
+**Entries in Ukrainian.** Agents write entries in English. With the Ukrainian interface the entry you open and the conflicts you look at are translated by the AI agent itself: the server runs `claude -p` (Claude Code on your computer, without tools and project files). It takes a few seconds the first time; then the translation is kept in `data/translations.db`. The entry is not changed, and one click shows the original. `AI_MEMORY_TRANSLATE_MODEL` sets the model (default `haiku`).
+
 **Entries**
 
 ![Entries](docs/entries.png)
@@ -222,7 +224,7 @@ Memory entries are not sent anywhere by the system itself. The network is used f
 
 - the first download of the embedding models;
 - the Links page of the dashboard, which loads the vis-network library from a CDN;
-- "Translate" in the context menu of the Conflicts page: the text you selected is sent to Google Translate.
+- the translation of entries in the Ukrainian interface: the text of the entry goes to Anthropic through your own Claude Code. With the English interface or "Show the original" nothing is sent.
 
 What the agent reads from the memory becomes part of its conversation with the AI provider, like any other file it reads.
 
@@ -425,6 +427,7 @@ ai_memory_system/
 │   ├── handoff.py            # note for the next session
 │   ├── verify.py             # entries against the code
 │   ├── native_memory.py      # import of Claude Code's notes
+│   ├── translate.py          # entries in Ukrainian, by the agent
 │   ├── usefulness.py         # what was shown and used
 │   ├── conflict.py, conflict_resolver.py, revert_detector.py
 │   ├── decay.py, deduplicator.py, updater.py, lint.py
@@ -434,10 +437,11 @@ ai_memory_system/
 ├── ui/                       # dashboard: plain HTML, CSS and JavaScript
 ├── docs/                     # screenshots, INTEGRATION.md
 ├── templates/                # Copilot instructions template
-├── tests/                    # 259 tests: python -m pytest tests
+├── tests/                    # 270 tests: python -m pytest tests
 ├── data/                     # your memory; not in git
 │   ├── connected_projects.json
 │   ├── embeddings.db
+│   ├── translations.db
 │   └── projects/<name>/      # memory.db, .snapshots/, wiki/
 ├── mcp_server.py             # MCP server
 ├── server.py                 # dashboard and daemon
@@ -521,7 +525,7 @@ python D:\ai_memory_system\connect.py --all
 
 ### Веб-інтерфейс
 
-`python server.py --project my_app` відкриває http://localhost:5001. Мова перемикається вгорі праворуч.
+`python server.py --project my_app` відкриває http://localhost:5001. Мова перемикається вгорі праворуч. В українському інтерфейсі відкритий запис і суперечності перекладає сам AI-агент (Claude Code на вашому комп'ютері). Перший раз це триває кілька секунд, далі переклад береться з `data/translations.db`. Сам запис не змінюється, оригінал відкривається одним натисканням.
 
 - **Огляд**: чи все гаразд, що потребує вашого рішення, наскільки пам'ять допомогла і скільки коштувала, останні записи, файли й теми
 - **Записи**: один пошук у текстах, файлах і тегах; праворуч повний запис, який можна закріпити, позначити правильним, неправильним чи застарілим
@@ -541,7 +545,7 @@ python D:\ai_memory_system\connect.py --all
 
 ### Що виходить за межі комп'ютера
 
-Сама система записи нікуди не надсилає. Мережа потрібна для першого завантаження моделей, для бібліотеки vis-network на сторінці «Зв'язки» і для пункту «Перекласти» на сторінці суперечностей: виділений текст іде в Google Translate. Те, що агент читає з пам'яті, стає частиною його розмови з AI-провайдером.
+Сама система записи нікуди не надсилає. Мережа потрібна для першого завантаження моделей, для бібліотеки vis-network на сторінці «Зв'язки» і для перекладу записів в українському інтерфейсі: текст запису йде до Anthropic через ваш Claude Code. В англійському інтерфейсі або після «Показати оригінал» нічого не надсилається. Те, що агент читає з пам'яті, стає частиною його розмови з AI-провайдером.
 
 ---
 

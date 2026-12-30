@@ -3,7 +3,8 @@
  */
 import { API, State, go, toast, fail } from './app.js';
 import { t, tn } from './translations.js';
-import { $, TYPES, esc, num, pct, typeMark, typeName, statusMark, trust, isLive, isArchived, shortFile, ago, fullDate } from './common.js';
+import { local, translationState, translateEntry, translationClick } from './translate.js';
+import { $, TYPES, translationNote, esc, num, pct, typeMark, typeName, statusMark, trust, isLive, isArchived, shortFile, ago, fullDate } from './common.js';
 
 const PAGE = 60;
 const REJECTED = 0.25;     // the lowest reliability, see core/decay.py
@@ -16,7 +17,8 @@ function filter() {
   const q = $('entrySearch').value.trim().toLowerCase();
   const type = $('entryType').value, status = $('entryStatus').value, sort = $('entrySort').value;
   const inStatus = e => !status || (status === 'live' ? isLive(e) : status === 'archived' ? isArchived(e) : e.status === status);
-  const text = e => [e.id, e.description, e.cause, e.fix, e.task, ...(e.decisions || []), ...(e.tried || []), ...(e.files || []), ...(e.tags || [])].join('\n').toLowerCase();
+  const words = e => [e.description, e.cause, e.fix, e.task, ...(e.decisions || []), ...(e.tried || [])];
+  const text = e => [e.id, ...words(e), ...words(local(e)), ...(e.files || []), ...(e.tags || [])].join('\n').toLowerCase();
   const fits = q.startsWith('#') ? e => (e.tags || []).some(x => x.toLowerCase() === q.slice(1))
     : e => q.split(/\s+/).every(w => text(e).includes(w));
   found = all.filter(e => (!type || e.type === type) && inStatus(e) && (!q || fits(e)));
@@ -31,7 +33,7 @@ function renderList() {
   $('entryCount').textContent = `${num(found.length)} ${tn('n.entries', found.length)}`;
   $('entryList').innerHTML = found.slice(0, limit).map(e => `
     <button class="item ${e.id === openId ? 'on' : ''}" data-id="${esc(e.id)}">
-      <span class="title">${esc(e.description)}</span>
+      <span class="title">${esc(local(e).description)}</span>
       <span class="meta">${typeMark(e.type)}${statusMark(e)}<span class="file">${esc(shortFile(e.files?.[0]))}</span>
         ${trust(e.confidence)}<span>${ago(e.timestamp)}</span></span>
     </button>`).join('') + (found.length > limit ? `<button class="btn more" data-more>${t('home.all')}</button>` : '')
@@ -51,11 +53,11 @@ export function entryBody(e) {
 function links(key, ids) {
   ids = [ids].flat().filter(Boolean);
   return ids.length ? `<div class="field"><span>${t(key)}</span>${ids.map(id =>
-    `<button class="link" data-id="${esc(id)}">${esc(byId(id)?.description || id)}</button>`).join('')}</div>` : '';
+    `<button class="link" data-id="${esc(id)}">${esc(local(byId(id))?.description || id)}</button>`).join('')}</div>` : '';
 }
 
 function renderDetail() {
-  const box = $('entryDetail'), e = openId && byId(openId);
+  const box = $('entryDetail'), e = openId && local(byId(openId));
   if (!e) { box.innerHTML = `<div class="empty">${t('entries.pick')}</div>`; return; }
   const pinned = (e.tags || []).includes('pinned');
   const code = a => (a?.length ? `<code>${a.map(esc).join(', ')}</code>` : '');
@@ -67,6 +69,7 @@ function renderDetail() {
     <h3>${esc(e.description)}</h3>
     <div class="head"><span>${fullDate(e.timestamp)}</span><code>${esc(e.id.slice(0, 8))}</code>
       ${e.branch ? `<code>${esc(e.branch)}${e.commit ? ` @ ${esc(e.commit.slice(0, 7))}` : ''}</code>` : ''}</div>
+    ${translationNote(translationState(e.id))}
     ${entryBody(e)}
     ${plain('detail.functions', code(e.functions))}
     ${plain('detail.task', e.task ? `<p>${esc(e.task)}</p>` : '')}
@@ -83,13 +86,29 @@ function renderDetail() {
       ${act('correct', t('detail.correct'))}${act('wrong', t('detail.wrong'), '', t('detail.archiveTip'))}
       ${e.status === 'active' ? act('superseded', t('detail.replaced')) : act('active', t('detail.restore'))}
     </div>`;
-  box.scrollTop = 0;
+}
+
+/** Ask for the translation of the open entry, unless the reader has already moved on. */
+function translateOpen() {
+  const id = openId;
+  if (!id) return;
+  setTimeout(async () => {
+    if (openId !== id || !(await translateEntry(id))) return;
+    renderList();
+    if (openId !== id) return;
+    const box = $('entryDetail'), y = box.scrollTop, tag = $('newTag')?.value;
+    renderDetail();
+    box.scrollTop = y;
+    if (tag) { $('newTag').value = tag; $('newTag').focus(); }
+  }, 300);
 }
 
 function openEntry(id) {
   openId = byId(id)?.id || null;
   document.querySelectorAll('#entryList .item').forEach(el => el.classList.toggle('on', el.dataset.id === openId));
   renderDetail();
+  $('entryDetail').scrollTop = 0;
+  translateOpen();
   document.querySelector('#entryList .item.on')?.scrollIntoView({ block: 'nearest' });
 }
 
@@ -138,8 +157,9 @@ export async function showEntries(want) {
     if (item) openEntry(item.dataset.id);
   };
   $('entryDetail').onclick = e => {
-    const d = e.target.closest('button')?.dataset || {};
-    if (d.id) openEntry(d.id);
+    const b = e.target.closest('button'), d = b?.dataset || {};
+    if (translationClick(b, openId)) { renderList(); renderDetail(); translateOpen(); }
+    else if (d.id) openEntry(d.id);
     else if (d.file) go('files', { file: d.file });
     else if (d.tag) { $('entrySearch').value = `#${d.tag}`; filter(); }
     else if (d.act) act(d.act);
