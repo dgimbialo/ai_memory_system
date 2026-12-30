@@ -552,11 +552,24 @@ python D:\ai_memory_system\connect.py --all
 
 ## License
 
-Copyright (c) 2026 Taras Pavlyk. Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+**[PolyForm Noncommercial License 1.0.0](LICENSE.md)** · Copyright (c) 2026 Taras Pavlyk
 
-- **Free for noncommercial use:** personal projects, study, research, and use by charities, educational institutions and government institutions. You may change the software and share it if you pass on the license and its `Required Notice` line.
-- **Commercial use needs written permission** from the author: djimbialo@gmail.com.
+| Who and what for | Terms |
+|---|---|
+| Personal projects, study, research, hobby | ✅ Free |
+| Schools, universities, charities, government institutions | ✅ Free |
+| Changing and sharing it for noncommercial purposes | ✅ Allowed, together with the license and its `Required Notice` line |
+| Any commercial use | ✉️ Only with the author's written permission: djimbialo@gmail.com |
 
-This is a summary: the text in [LICENSE](LICENSE) is what applies.
+This is a summary. The text in [LICENSE.md](LICENSE.md) is what applies.
 
-**Українською.** Безкоштовно для некомерційного використання: особисті проєкти, навчання, дослідження, а також благодійні організації, навчальні й державні установи. Програму можна змінювати й передавати іншим разом із ліцензією та рядком `Required Notice`. Для комерційного використання потрібен письмовий дозвіл автора: djimbialo@gmail.com. Це короткий виклад, діє текст у файлі [LICENSE](LICENSE).
+### Ліцензія українською
+
+| Хто і для чого | Умови |
+|---|---|
+| Особисті проєкти, навчання, дослідження, хобі | ✅ Безкоштовно |
+| Школи, університети, благодійні й державні установи | ✅ Безкоштовно |
+| Змінювати й передавати іншим для некомерційних цілей | ✅ Можна, разом із ліцензією та рядком `Required Notice` |
+| Будь-яке комерційне використання | ✉️ Лише з письмовим дозволом автора: djimbialo@gmail.com |
+
+Це короткий виклад. Діє текст у файлі [LICENSE.md](LICENSE.md).
