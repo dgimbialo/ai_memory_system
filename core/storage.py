@@ -258,6 +258,12 @@ class Storage:
             con.execute("DELETE FROM recall_seen WHERE ts < ?",
                         (datetime.fromtimestamp(time.time() - 14 * 86400, timezone.utc).isoformat(),))
 
+    def clear_seen(self, session_id: str) -> None:
+        """Forget what a session was shown (its context was compacted or cleared)."""
+        if session_id:
+            with _LOCK, self._conn(write=True) as con:
+                con.execute("DELETE FROM recall_seen WHERE session_id=?", (session_id,))
+
     def meta_get(self, key: str, default: Optional[str] = None) -> Optional[str]:
         v = self._meta_get(f"kv:{key}")
         return default if v is None else v

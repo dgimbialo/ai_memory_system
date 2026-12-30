@@ -44,7 +44,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "ai-memory"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 
 
 # ── diagnostics (stderr only — never pollute the stdio channel) ───────────────
@@ -112,22 +112,40 @@ TOOLS: List[Dict[str, Any]] = [
             "Semantic search over this project's accumulated memory (past bug "
             "fixes, decisions, features, gotchas). Call this BEFORE writing or "
             "changing code to recall how a file/feature was handled before and "
-            "to avoid re-introducing reverted approaches."
+            "to avoid re-introducing reverted approaches. Returns the best match in "
+            "detail and the others as one line each: open them with memory_get."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Natural-language description of what you are about to work on."},
-                "top_k": {"type": "integer", "description": "How many results (default 5).", "default": 5},
+                "top_k": {"type": "integer", "description": "How many results (default 6).", "default": 6},
+                "detail": {"type": "string", "enum": ["index", "full"], "default": "index",
+                           "description": "'full' prints every result in detail (long)."},
             },
             "required": ["query"],
+        },
+    },
+    {
+        "name": "memory_get",
+        "description": (
+            "Full text of memories by id (cause, fix, what did not work, decisions, files). "
+            "Use it for the index lines of memory_query and for ids shown by the hooks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"},
+                                   "description": "Up to 6 ids (8-char prefixes are fine)."}},
+            "required": ["ids"],
         },
     },
     {
         "name": "memory_add",
         "description": (
             "Record a new memory entry after you fix a bug, make a design "
-            "decision, or add a feature. Persists so future sessions remember it."
+            "decision, or add a feature. Persists so future sessions remember it. "
+            "Record failures too: approaches that did not work go into 'tried', and an "
+            "attempt that solved nothing is worth an entry of its own (failed=true)."
         ),
         "inputSchema": {
             "type": "object",
@@ -139,6 +157,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "fix": {"type": "string", "description": "What was changed / decided."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Files touched (repo-relative)."},
                 "functions": {"type": "array", "items": {"type": "string"}, "description": "Functions/symbols touched."},
+                "tried": {"type": "array", "items": {"type": "string"},
+                          "description": "What was tried and did NOT work, with the reason, one item each."},
+                "failed": {"type": "boolean", "description": "The whole entry is a failed attempt: shown later as 'tried, did not work'."},
+                "scope": {"type": "string", "enum": ["always", "topic"],
+                          "description": "Only for a rule. 'always': applies whatever the task is (language, commits, safety). 'topic': about one window, file, feature or task; give files/task."},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "decisions": {"type": "array", "items": {"type": "string"}},
                 "supersedes": {"type": "array", "items": {"type": "string"},
@@ -208,10 +231,12 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "memory_pin",
-        "description": "Pin (or unpin) a memory: pinned entries are shown at every session start and never decay. Use for standing rules.",
+        "description": "Pin (or unpin) a memory: pinned entries are standing rules and never decay. 'scope' sets when a rule is shown.",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "string"}, "pinned": {"type": "boolean", "default": True}},
+            "properties": {"id": {"type": "string"}, "pinned": {"type": "boolean", "default": True},
+                           "scope": {"type": "string", "enum": ["always", "topic"],
+                                     "description": "'always' = every session start, 'topic' = with its topic."}},
             "required": ["id"],
         },
     },
@@ -231,7 +256,29 @@ TOOLS: List[Dict[str, Any]] = [
             "single knowledge card. For each cluster, write the card with memory_add(type='note', "
             "summarizes=[ids...]) - a compact, current statement of what is true about that file."
         ),
-        "inputSchema": {"type": "object", "properties": {"min_entries": {"type": "integer", "default": 8}}},
+        "inputSchema": {"type": "object", "properties": {
+            "file": {"type": "string", "description": "Only the cluster of this file."},
+            "min_entries": {"type": "integer", "default": 8}}},
+    },
+    {
+        "name": "memory_handoff",
+        "description": (
+            "Save the state of unfinished work so that a NEW session continues it: it is shown in full "
+            "at the next session start. Use before the context gets full or when the user stops here."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "What the work is about, one line."},
+                "state": {"type": "string", "description": "What is done and verified, what is half done, what is running."},
+                "next_steps": {"type": "array", "items": {"type": "string"}, "description": "Concrete next actions, in order."},
+                "decisions": {"type": "array", "items": {"type": "string"}, "description": "Decisions and user wishes that still hold."},
+                "failed": {"type": "array", "items": {"type": "string"}, "description": "What did not work and must not be tried again."},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "task": {"type": "string"},
+            },
+            "required": ["goal", "state", "next_steps"],
+        },
     },
     {
         "name": "memory_stats",
@@ -253,12 +300,31 @@ _SESSION_RECALLS: Dict[str, Dict[str, set]] = {}
 _AUTO_REINFORCE_DELTA: float = 0.05
 _AUTO_REINFORCE_MAX_PER_ADD: int = 3
 
+# What the current tool call showed / opened: written into its log event, so the
+# usefulness report can tell which memories were worth showing.
+_AFFECTED: List[str] = []
+_TIPS_GIVEN: set = set()
+
+
+def _verdict(eng) -> Dict[str, Any]:
+    try:
+        from core.verify import load
+        return load(eng.storage)
+    except Exception:
+        return {}
+
+
+def _one_line(text: str, width: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= width else text[:width].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
 
 def _tool_memory_query(args: Dict[str, Any]) -> str:
     query = str(args.get("query", "")).strip()
     if not query:
         return "Error: 'query' is required."
-    top_k = int(args.get("top_k", 5) or 5)
+    top_k = max(1, min(int(args.get("top_k", 6) or 6), 30))
+    full = args.get("detail") == "full"
     eng = _engine()
     results = eng.query_memory(query, top_k=top_k, fmt="concise")
     if not results:
@@ -280,20 +346,106 @@ def _tool_memory_query(args: Dict[str, Any]) -> str:
         eng.run_daily_maintenance()
     except Exception:
         pass
-    lines = [f"Top {len(results)} memories for: {query!r}\n"]
-    for r in results:
-        tags = ", ".join(r.get("tags", []))
-        unstable = "  ⚠ UNSTABLE (repeatedly reverted)" if "unstable" in r.get("tags", []) else ""
-        lines.append(
-            f"• [{r['id'][:8]}] score={r['score']} ({r.get('type')}, {r.get('status')}) "
-            f"{r.get('description')}{unstable}\n"
-            f"    fix: {r.get('fix_summary', '')}\n"
-            f"    files: {', '.join(r.get('files', []))}"
-            + (f"\n    tags: {tags}" if tags else "")
-        )
-    lines.append("\n(memory_confirm <id> when an entry proves right, memory_reject <id> when it is wrong; "
+    from core.verify import mark as _mark
+    verdict = _verdict(eng)
+    _AFFECTED.extend(r["id"] for r in results)
+    lines = [f"{len(results)} memories for: {_one_line(query, 100)!r}"]
+    for n, r in enumerate(results):
+        tags = r.get("tags", [])
+        marks = "".join([" ⚠UNSTABLE" if "unstable" in tags else "",
+                         " ✗TRIED, DID NOT WORK" if "failed-attempt" in tags else "",
+                         " CARD" if "card" in tags else "",
+                         " ⚠in conflict" if r.get("status") == "conflict" else ""])
+        stale = _mark(verdict, r["id"])
+        head = f"• [{r['id'][:8]}] {r['score']:.2f} ({r.get('type')}, {(r.get('timestamp') or '')[:10]}){marks} "
+        files = r.get("files") or []
+        shown = ", ".join(files[:6]) + (f" +{len(files) - 6}" if len(files) > 6 else "")
+        if full or n == 0:          # the best match (or everything) in detail
+            lines.append(head + (r.get("description") or "" if full else _one_line(r.get("description"), 600)))
+            if r.get("fix_summary"):
+                lines.append(f"    fix: {r['fix_summary']}")
+            if r.get("tried"):
+                lines.append("    did not work: " + _one_line("; ".join(map(str, r["tried"])), 300))
+            if shown:
+                lines.append(f"    files: {shown}")
+            if stale:
+                lines.append(f"    {stale}")
+        else:
+            short = ", ".join(f.replace("\\", "/").rsplit("/", 1)[-1] for f in files[:2])
+            lines.append(head + _one_line(r.get("description"), 170) + (f"  → {short}" if short else "")
+                         + (f"  {stale}" if stale else ""))
+    lines.append("(memory_get [ids] = full entries; memory_confirm / memory_reject <id> when one proves right / wrong; "
                  "to correct one, memory_add with supersedes=[id])")
     return "\n".join(lines)
+
+
+def _tool_memory_get(args: Dict[str, Any]) -> str:
+    refs = args.get("ids") or args.get("id") or []
+    refs = [refs] if isinstance(refs, str) else list(refs)
+    if not refs:
+        return "Error: 'ids' is required."
+    from core.verify import mark as _mark
+    eng = _engine()
+    verdict = _verdict(eng)
+    by_id = {e.get("id"): e for e in eng.list_memory()}
+    out: List[str] = []
+    opened: List[str] = []
+    for ref in refs[:6]:
+        try:
+            e = by_id[eng.resolve_id(str(ref))]
+        except KeyError:
+            out.append(f"[{ref}] not found in this project")
+            continue
+        opened.append(e["id"])
+        tags = [t for t in e.get("tags") or [] if not t.startswith("project:")]
+        head = [f"[{e['id'][:8]}] {e.get('type')}, {e.get('status')}, {(e.get('timestamp') or '')[:10]}, "
+                f"conf={float(e.get('confidence') or 0):.2f}"]
+        for key in ("task", "branch"):
+            if e.get(key):
+                head.append(f"{key} {e[key]}")
+        part = [", ".join(head), e.get("description") or ""]
+        if e.get("superseded_by"):
+            part.insert(1, f"⚠ replaced by [{e['superseded_by'][:8]}]: open that one instead")
+        if _mark(verdict, e["id"]):
+            part.insert(1, _mark(verdict, e["id"]))
+        for label, key in (("cause", "cause"), ("fix", "fix")):
+            if e.get(key):
+                part.append(f"{label}: {e[key]}")
+        for label, key in (("did not work", "tried"), ("decisions", "decisions")):
+            if e.get(key):
+                part.append(f"{label}:\n" + "\n".join(f"  - {d}" for d in e[key]))
+        if e.get("files"):
+            part.append("files: " + ", ".join(e["files"]))
+        if e.get("functions"):
+            part.append("functions: " + ", ".join(e["functions"]))
+        if e.get("supersedes"):
+            part.append("replaces: " + ", ".join(i[:8] for i in e["supersedes"]))
+        if tags:
+            part.append("tags: " + ", ".join(tags))
+        text = "\n".join(part)
+        out.append(text if len(text) <= 7000 else text[:7000] + "\n… (cut)")
+    if opened:
+        _AFFECTED.extend(opened)
+        try:
+            eng.touch_used(opened)
+        except Exception:
+            pass
+    return "\n\n".join(out)
+
+
+def _tool_memory_handoff(args: Dict[str, Any]) -> str:
+    try:
+        r = _engine().save_handoff(
+            goal=str(args.get("goal") or ""), state=str(args.get("state") or ""),
+            next_steps=args.get("next_steps") or [], decisions=args.get("decisions") or [],
+            failed=args.get("failed") or [], files=args.get("files") or [], task=str(args.get("task") or ""))
+    except ValueError as exc:
+        return f"Error: {exc}."
+    _AFFECTED.append(r["entry"]["id"])
+    msg = f"✅ Hand-off {r['entry']['id'][:8]} saved. It opens the next session of this project in full."
+    if r["replaced"]:
+        msg += f" Replaced {len(r['replaced'])} older hand-off(s)."
+    return msg + "\nTell the user: start a new session (or /clear) in this project and say \"continue\"."
 
 
 def _file_frequencies(eng):
@@ -319,7 +471,10 @@ def _tool_memory_add(args: Dict[str, Any]) -> str:
         "fix": args.get("fix", ""),
         "files": args.get("files", []) or [],
         "functions": args.get("functions", []) or [],
-        "tags": (args.get("tags", []) or []) + ["mcp"],
+        "tags": (args.get("tags", []) or []) + ["mcp"] + (["failed-attempt"] if args.get("failed") else []),
+        "tried": [str(t) for t in (args.get("tried") or []) if str(t).strip()]
+                 if not isinstance(args.get("tried"), str) else [args["tried"]],
+        "scope": str(args.get("scope", "") or ""),
         "decisions": args.get("decisions", []) or [],
         "supersedes": args.get("supersedes", []) or [],
         "summarizes": args.get("summarizes", []) or [],
@@ -335,7 +490,10 @@ def _tool_memory_add(args: Dict[str, Any]) -> str:
     if entry.get("summarizes"):
         msg += f"\n🗂 Knowledge card created over {len(entry['summarizes'])} entr(ies)."
     if "pinned" in (entry.get("tags") or []):
-        msg += "\n📌 Pinned: shown at every session start, never decays."
+        from core.rules import scope_of
+        msg += ("\n📌 Rule for every session (scope=always)." if scope_of(entry) == "always" else
+                "\n📌 Topic rule: shown when a prompt or a file touches it. If it must hold in every "
+                "session: memory_pin(id, scope='always').")
     if result.get("revert_warning"):
         msg += "\n⚠ " + result["revert_warning"].get("message", "Revert pattern detected.")
     for m in result.get("auto_merged") or []:
@@ -379,7 +537,28 @@ def _tool_memory_add(args: Dict[str, Any]) -> str:
     if payload["type"] == "bug_fix" and not (payload["cause"] or "").strip():
         msg += ("\n💡 Tip: this bug_fix has no 'cause'. Add the root cause next time - "
                 "it is what makes the memory valuable when the bug resurfaces.")
+    # Failures are the knowledge that is lost first. Asked once per server run.
+    if payload["type"] == "bug_fix" and not payload["tried"] and "tried" not in _TIPS_GIVEN:
+        _TIPS_GIVEN.add("tried")
+        msg += ("\n💡 If something was tried on the way and did not work, record it (tried=[...] here, or "
+                "failed=true for a dead end): it saves the next session the same detour.")
+    msg += _card_tip(eng, payload)
     return msg
+
+
+def _card_tip(eng, payload: Dict[str, Any]) -> str:
+    """Whoever just worked on a file is the best author of its knowledge card."""
+    if "card" in _TIPS_GIVEN or payload["summarizes"] or not payload["files"]:
+        return ""
+    try:
+        due = eng.card_due(payload["files"][:4], min_entries=12)
+    except Exception:
+        return ""
+    if not due:
+        return ""
+    _TIPS_GIVEN.add("card")
+    return (f"\n🗂 {due['file']} now has {due['count']} separate memories. You know this file at the moment: when the "
+            f"user's task is done, merge them into one card (memory_consolidate(file=\"{due['file']}\")).")
 
 
 def _tool_memory_resolve(args: Dict[str, Any]) -> str:
@@ -405,9 +584,14 @@ def _tool_memory_pin(args: Dict[str, Any]) -> str:
         return "Error: 'id' is required."
     try:
         r = _engine().set_pinned(eid, bool(args.get("pinned", True)))
+        if args.get("scope"):
+            _engine().set_scope(eid, str(args["scope"]))
     except KeyError:
         return f"Error: no memory with id {eid}."
-    return f"📌 {r['id'][:8]} {'pinned' if r['pinned'] else 'unpinned'}."
+    except ValueError as exc:
+        return f"Error: {exc}."
+    return (f"📌 {r['id'][:8]} {'pinned' if r['pinned'] else 'unpinned'}"
+            + (f", scope={args['scope']}" if args.get("scope") else "") + ".")
 
 
 def _tool_memory_task(args: Dict[str, Any]) -> str:
@@ -425,19 +609,26 @@ def _tool_memory_task(args: Dict[str, Any]) -> str:
 
 
 def _tool_memory_consolidate(args: Dict[str, Any]) -> str:
-    clusters = _engine().consolidation_candidates(min_entries=int(args.get("min_entries", 8) or 8))
+    clusters = _engine().consolidation_candidates(min_entries=int(args.get("min_entries", 8) or 8),
+                                                  file=str(args.get("file") or ""))
     if not clusters:
         return "Nothing to consolidate: no file has enough un-carded entries."
     lines = [f"{len(clusters)} cluster(s) ready for a knowledge card. For each: read the entries, then "
              "memory_add(type='note', description='CARD <file>: ...', fix='<what is currently true>', "
-             "files=[file], summarizes=[all ids]).\n"]
+             "files=[file], summarizes=[all ids]). State the design as it stands, the rules and the traps in "
+             "at most ~1500 characters; leave out history and whatever a later entry reversed. "
+             "Check doubtful points against the code.\n"]
     for c in clusters:
-        lines.append(f"## {c['surface']}  ({c['count']} entries)")
+        lines.append(f"## {c['surface']}  ({c['count']} entries"
+                     + (f", the newest {len(c['entries'])} listed" if c["count"] > len(c["entries"]) else "") + ")")
+        lines.append("  ids: " + ", ".join(e["id"][:8] for e in c["entries"]))
+        if c.get("existing_cards"):
+            lines.append("  a card exists: build on it and replace it with supersedes=["
+                         + ", ".join(i[:8] for i in c["existing_cards"]) + "]")
         for e in c["entries"]:
             lines.append(f"- [{e['id'][:8]}] {e['timestamp']} ({e['type']}) {e['description'][:150]}")
             if e.get("fix"):
                 lines.append(f"    fix: {e['fix'][:220]}")
-        lines.append("  ids: " + ", ".join(e["id"][:8] for e in c["entries"]))
     return "\n".join(lines)[:24000]
 
 
@@ -447,6 +638,7 @@ def _tool_memory_confirm(args: Dict[str, Any]) -> str:
         return "Error: 'id' is required."
     try:
         r = _engine().reinforce(eid, reason="confirmed via MCP")
+        _AFFECTED.append(r["id"])
         return f"✅ Reinforced {eid}: confidence {r['old']} → {r['new']} (used {r['usage_count']}×)."
     except KeyError:
         return f"Error: no memory with id {eid}."
@@ -509,6 +701,8 @@ def _tool_memory_stats(_: Dict[str, Any]) -> str:
 
 _DISPATCH = {
     "memory_query": _tool_memory_query,
+    "memory_get": _tool_memory_get,
+    "memory_handoff": _tool_memory_handoff,
     "memory_add": _tool_memory_add,
     "memory_confirm": _tool_memory_confirm,
     "memory_reject": _tool_memory_reject,
@@ -571,10 +765,11 @@ def _handle(message: Dict[str, Any]) -> None:
             return
         import time as _time
         _t0 = _time.perf_counter()
+        _AFFECTED.clear()
         try:
             text = fn(args)
             _result(req_id, {"content": [{"type": "text", "text": text}], "isError": False})
-            _audit_mcp(name, args, 200, (_time.perf_counter() - _t0) * 1000)
+            _audit_mcp(name, args, 200, (_time.perf_counter() - _t0) * 1000, len(text))
         except Exception as exc:  # tool errors are reported in-band, not as RPC errors
             _log("tool error:\n" + traceback.format_exc())
             _result(req_id, {
@@ -587,7 +782,7 @@ def _handle(message: Dict[str, Any]) -> None:
     _error(req_id, -32601, f"Method not found: {method}")
 
 
-def _audit_mcp(tool: str, args: Dict[str, Any], status: int, duration_ms: float) -> None:
+def _audit_mcp(tool: str, args: Dict[str, Any], status: int, duration_ms: float, chars: int = 0) -> None:
     """Write an MCP tool call to the activity_log of the active project.
 
     This lets the web UI show MCP calls from Cursor / VS Code / Claude Code
@@ -598,7 +793,9 @@ def _audit_mcp(tool: str, args: Dict[str, Any], status: int, duration_ms: float)
         from datetime import datetime, timezone as _tz
         eng._log(
             action=f"mcp:{tool}",
-            affected=[],
+            affected=list(_AFFECTED),
+            chars=chars,
+            session=os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
             reason=f"MCP tool call (status={status}, {duration_ms:.0f}ms) args={json.dumps(args, ensure_ascii=False, default=str)[:200]}",
         )
     except Exception:

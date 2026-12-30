@@ -6,7 +6,8 @@ Output (stdout): VS Code protocol JSON (``systemMessage``) or, with
 
 The summary is budgeted by section, most important first:
 
-    1. Rules (pinned)                    - standing instructions, always shown
+    0. Hand-off                          - full once, then one line
+    1. Rules that always apply           - the rest arrive with their topic
     2. Key Decisions & Durable Knowledge - the "why" that must not be relearned
     3. High-Confidence Memories
     4. Last session                      - hand-off from the previous session
@@ -19,6 +20,7 @@ important lines are dropped - the old version built everything and cut the
 tail, which silently removed recent activity, conflicts and stats once a store
 grew (5450 chars against a 4000 cap on a 419-entry store, audit #4).
 
+Silent in headless runs (core/hook_gate.py).
 Exit code 0 always - never block the session.
 """
 from __future__ import annotations
@@ -36,11 +38,14 @@ DATA_DIR = ROOT / "data"
 CONFLICTS_N = 3
 # Maximum total characters injected (keep the context-window cost small)
 MAX_CHARS = 5000
-RULES_BUDGET = 2400
+RULES_BUDGET = 3300
+SHOW_ALL_RULES = 12       # with so few rules, those without an explicit scope all show
+RULE_WIDTH = (100, 170)   # narrow / wide line of one rule
 # An automated loop opening a session every couple of minutes (one project
 # logged 2871 injections in a month) gets the compact form instead.
 STORM_WINDOW_MIN = 30
 STORM_MAX_INJECTIONS = 6
+CARD_MIN_ENTRIES = 12
 
 
 def _detect_project_from_session(data: dict) -> str | None:
@@ -103,19 +108,24 @@ def _is_pinned(e: dict) -> bool:
 
 def _build_summary(entries: list, conflicts: list, project: str | None,
                    budget: int = MAX_CHARS, compact: bool = False,
-                   shown_ids: list | None = None) -> str:
+                   shown_ids: list | None = None, hidden: set | None = None,
+                   chore: str = "", handoffs: list | None = None) -> str:
     """Relevance-first, budget-fitted session context.
 
     ``shown_ids`` (when given) receives the ids of every entry rendered, so the
     per-prompt recall hook does not repeat them later in the same session.
+    ``hidden``: ids whose files no longer exist. ``chore``: one housekeeping
+    line. ``handoffs``: rendered lines, on top of the budget (rare, one-off).
     """
+    from core.rules import scope_of, short_text
+    hidden = hidden or set()
     now = datetime.now(timezone.utc)
     global _SORTED_TS
     _SORTED_TS = sorted(e.get("timestamp") or "" for e in entries)
     shown: set = set()
 
     project_label = project or "default"
-    head = f"## Project Memory — {project_label}  ({now.strftime('%Y-%m-%d %H:%M UTC')})\n"
+    head = f"## Project Memory: {project_label}  ({now.strftime('%Y-%m-%d %H:%M UTC')})\n"
 
     # Entries in an unresolved conflict are still knowledge - shown with a
     # warning marker. Archived (floor + long-unused) and carded (covered by a
@@ -123,6 +133,7 @@ def _build_summary(entries: list, conflicts: list, project: str | None,
     live = [e for e in entries if e.get("status") in ("active", "conflict")
             and "archived" not in (e.get("tags") or [])]
     active = [e for e in live if "carded" not in (e.get("tags") or [])
+              and e.get("id") not in hidden
               and "session-summary" not in (e.get("tags") or [])]
 
     by_type: dict[str, int] = {}
@@ -139,17 +150,28 @@ def _build_summary(entries: list, conflicts: list, project: str | None,
     blocks: list[tuple[str, list[str]]] = []   # (header, lines) in priority order
 
     # 1. Rules: standing instructions from the user/client. Never ranked away.
-    rules = sorted((e for e in live if _is_pinned(e)),
+    # Rules about one topic come with the prompt or the file they concern.
+    pinned = [e for e in live if _is_pinned(e)]
+    few = len(pinned) <= SHOW_ALL_RULES
+    rules = sorted((e for e in pinned if scope_of(e) == "always"
+                    or (few and not e.get("scope"))),
                    key=lambda e: e.get("timestamp") or "", reverse=True)
+    topic_ids = {e.get("id") for e in pinned} - {e.get("id") for e in rules}
+    active = [e for e in active if e.get("id") not in topic_ids]
+    topical = len(pinned) - len(rules)
+    width = max(RULE_WIDTH[0], min(RULE_WIDTH[1], RULES_BUDGET // max(len(rules), 1) - 14))
     rule_lines, used = [], 0
     for e in rules:
-        line = f"- [{e.get('id', '?')[:8]}] {(e.get('description') or '')[:170]}"
+        line = f"- [{e.get('id', '?')[:8]}] {short_text(e, width)}"
         if used + len(line) > RULES_BUDGET:
-            rule_lines.append(f"- (+{len(rules) - len(rule_lines)} more rules: memory_query \"rules\")")
+            rule_lines.append(f"- (+{len(rules) - len(rule_lines)} more: memory_query \"rules\")")
             break
         rule_lines.append(line)
         used += len(line) + 1
         shown.add(e.get("id"))
+    if topical:
+        rule_lines.append(f"- ({topical} more rules cover single topics; they appear with the prompt or file "
+                          "they concern, or via memory_query \"rules <topic>\")")
     if rule_lines:
         blocks.append(("### Rules (always apply)", rule_lines))
 
@@ -179,7 +201,8 @@ def _build_summary(entries: list, conflicts: list, project: str | None,
             blocks.append(("### High-Confidence Memories", lines))
 
         # 4. Hand-off: what the previous session recorded.
-        summaries = sorted((e for e in live if "session-summary" in (e.get("tags") or [])),
+        summaries = sorted((e for e in live if "session-summary" in (e.get("tags") or [])
+                            and "handoff" not in (e.get("tags") or [])),
                            key=lambda e: e.get("timestamp") or "", reverse=True)
         if summaries:
             last = summaries[0]
@@ -217,8 +240,13 @@ def _build_summary(entries: list, conflicts: list, project: str | None,
 
     # Fit to budget: header and footer always; blocks in priority order, the
     # lowest-priority lines are the ones that get dropped.
+    if chore:
+        foot += "\n" + chore
     remaining = budget - len(head) - len(foot) - 2
     parts = [head]
+    if handoffs:
+        parts.append("### Hand-off from the previous session (continue from here)\n"
+                     + "\n".join(handoffs) + "\n")
     for header, lines in blocks:
         cost = len(header) + 1
         kept = []
@@ -236,6 +264,45 @@ def _build_summary(entries: list, conflicts: list, project: str | None,
     if shown_ids is not None:
         shown_ids.extend(i for i in shown if i)
     return "\n".join(parts)
+
+
+def _handoff_lines(st, entries: list, session_id: str) -> tuple[list, list]:
+    """(lines, ids): the newest hand-off in full until some session took it over."""
+    from core import handoff
+    notes = handoff.live_notes(entries)[:3]
+    if not notes:
+        return [], []
+    used = handoff.used_map(st)
+    lines, ids = [], []
+    for n, e in enumerate(notes):
+        fresh = n == 0 and used.get(e["id"], session_id) == session_id
+        lines += handoff.render(e, fresh)
+        ids.append(e["id"])
+        if fresh and session_id:
+            handoff.mark_used(st, e["id"], session_id)
+    return lines, ids
+
+
+def _card_chore(st, entries: list) -> str:
+    """Once a day: ask for the most overdue knowledge card."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if st.meta_get("card_chore") == today:
+        return ""
+    counts: dict[str, int] = {}
+    skip = {"archived", "card", "carded", "session-summary", "pinned"}
+    for e in entries:
+        if (e.get("status") in ("active", "conflict") and e.get("type") != "rule"
+                and not (skip & set(e.get("tags") or []))):
+            for f in set(e.get("files") or []):
+                counts[f] = counts.get(f, 0) + 1
+    if not counts:
+        return ""
+    f, n = max(counts.items(), key=lambda kv: kv[1])
+    if n < CARD_MIN_ENTRIES:
+        return ""
+    st.meta_set("card_chore", today)
+    return (f"Housekeeping (when the user's task is done, or in a background subagent): {f} has {n} separate "
+            f"memories. Merge them into one knowledge card: memory_consolidate(file=\"{f}\") explains how.")
 
 
 def _read_hook_input(timeout: float = 2.0) -> dict:
@@ -262,6 +329,9 @@ def _read_hook_input(timeout: float = 2.0) -> dict:
 
 
 def main() -> None:
+    from core.hook_gate import skip_reason
+    if skip_reason():
+        sys.exit(0)
     # The hook output (and memory content) is UTF-8; Windows consoles default to
     # cp1252 and would crash on characters like → / ⚠ / ↔. Force UTF-8.
     for _stream in (sys.stdout, sys.stderr):
@@ -326,7 +396,22 @@ def main() -> None:
         st = None
 
     shown_ids: list = []
-    summary = _build_summary(entries, conflicts, project, compact=compact, shown_ids=shown_ids)
+    hidden: set = set()
+    chore, handoffs = "", []
+    if st is not None:
+        try:
+            if data.get("source") in ("compact", "clear"):
+                st.clear_seen(session_id)  # what was shown before is gone from the context
+            from core.verify import load as load_verdict
+            hidden = set(load_verdict(st).get("gone") or {})
+            handoffs, hand_ids = _handoff_lines(st, entries, session_id)
+            shown_ids += hand_ids
+            if not compact and data.get("source") != "compact":
+                chore = _card_chore(st, entries)
+        except Exception:
+            pass
+    summary = _build_summary(entries, conflicts, project, compact=compact, shown_ids=shown_ids,
+                             hidden=hidden, chore=chore, handoffs=handoffs)
 
     # Injection IS a read of the store - make it visible to the loop metric,
     # and remember what was shown so prompt recall does not repeat it.
@@ -335,7 +420,7 @@ def main() -> None:
             st.append_log("activity_log.json", {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "action": "inject_context",
-                "affected": [],
+                "affected": shown_ids, "chars": len(summary), "session": session_id,
                 "reason": "SessionStart hook injected memory summary ({} entries considered, "
                           "project={}{})".format(len(entries), project or "default",
                                                  ", compact" if compact else ""),

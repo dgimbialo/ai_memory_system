@@ -98,6 +98,19 @@
           <div class="kpi-value">—</div><div class="kpi-label">Archived</div>
         </div>
       </div>
+      <div class="chart-card use-card" id="useCard">
+        <div class="use-head">
+          <h3 class="chart-title" data-i18n="use.title">Is the memory useful?</h3>
+          <select id="useDays" class="select-box">
+            <option value="7">7</option><option value="30" selected>30</option><option value="90">90</option>
+          </select>
+          <span class="use-days" data-i18n="use.days">days</span>
+        </div>
+        <div class="use-tiles" id="useTiles"></div>
+        <div class="use-scroll"><table class="use-table" id="useTable"></table></div>
+        <p class="use-note" data-i18n="use.note"></p>
+        <div class="use-lists" id="useLists"></div>
+      </div>
       <div class="charts-grid">
         <div class="chart-card">
           <h3 class="chart-title" data-i18n="chart.entryTypes">Entry Types</h3>

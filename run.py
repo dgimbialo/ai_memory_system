@@ -65,6 +65,8 @@ def cmd_add_memory(args: argparse.Namespace) -> int:
         "test_ids": args.test_ids or [],
         "supersedes": args.supersedes or [],
         "summarizes": args.summarizes or [],
+        "tried": args.tried or [],
+        "scope": args.scope or "",
         "task": args.task or "",
     }
     result = _engine(args.project).add_memory(payload)
@@ -95,7 +97,50 @@ def cmd_move_entries(args: argparse.Namespace) -> int:
 
 
 def cmd_consolidation_candidates(args: argparse.Namespace) -> int:
-    _print(_engine(args.project).consolidation_candidates(min_entries=args.min_entries))
+    _print(_engine(args.project).consolidation_candidates(min_entries=args.min_entries, file=args.file or ""))
+    return 0
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    _print(_engine(args.project).save_handoff(
+        goal=args.goal, state=args.state or "", next_steps=args.next or [], decisions=args.decision or [],
+        failed=args.failed or [], files=args.files or [], task=args.task or ""))
+    return 0
+
+
+def cmd_scope(args: argparse.Namespace) -> int:
+    eng = _engine(args.project)
+    _print([eng.set_scope(i, args.scope) for i in args.ids])
+    return 0
+
+
+def cmd_usefulness(args: argparse.Namespace) -> int:
+    from core.usefulness import report
+    _print(report(_engine(args.project).storage, args.days))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from core import verify
+    slug = args.project or "default"
+    root = Path(args.repo_path) if args.repo_path else None
+    r = verify.run(_engine(args.project).storage, slug.strip().lower().replace(" ", "_"), root)
+    _print(r if r is not None else {"error": "no git project folder is known for this store"})
+    return 0
+
+
+def cmd_import_native(args: argparse.Namespace) -> int:
+    from core import native_memory
+    from core.gitinfo import project_path
+    slug = (args.project or "default").strip().lower().replace(" ", "_")
+    folder = Path(args.folder) if args.folder else None
+    if folder is None:
+        root = project_path(slug)
+        folder = native_memory.folder_for(root) if root else None
+    if folder is None:
+        _print({"error": "no native Claude memory folder for this project"})
+        return 0
+    _print(native_memory.sync(_engine(args.project), folder, dry_run=args.dry_run))
     return 0
 
 
@@ -127,6 +172,9 @@ def cmd_session_summary(args: argparse.Namespace) -> int:
 
 def cmd_list_memory(args: argparse.Namespace) -> int:
     rows = _engine(args.project).list_memory(type_=args.type, status=args.status)
+    if args.file:
+        from core.filematch import same_file
+        rows = [e for e in rows if any(same_file(f, args.file) for f in e.get("files") or [])]
     _print(rows)
     return 0
 
@@ -341,6 +389,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--summarizes", nargs="*", default=[],
                    help="Knowledge card: ids of the entries it consolidates")
     a.add_argument("--task", default="", help="Ticket reference, e.g. '#1145' or 'SS-809'")
+    a.add_argument("--tried", nargs="*", default=[], help="What was tried and did not work")
+    a.add_argument("--scope", default="", choices=["", "always", "topic"], help="When a rule is shown")
     a.add_argument("--description", required=True)
     a.add_argument("--cause", default="")
     a.add_argument("--fix", default="")
@@ -374,6 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     l = sub.add_parser("list_memory", help="List memory entries")
     l.add_argument("--type", default=None)
     l.add_argument("--status", default=None)
+    l.add_argument("--file", default=None, help="Only entries about this file")
     l.set_defaults(func=cmd_list_memory)
 
     d = sub.add_parser("detect_conflicts", help="Run full conflict scan")
@@ -646,11 +697,40 @@ def build_parser() -> argparse.ArgumentParser:
     cc = sub.add_parser("consolidation_candidates",
                         help="Clusters of entries per file that are ready for a knowledge card")
     cc.add_argument("--min-entries", dest="min_entries", type=int, default=8)
+    cc.add_argument("--file", default="", help="Only the cluster of this file")
     cc.set_defaults(func=cmd_consolidation_candidates)
 
     sub.add_parser("auto_session_summary",
                    help="Write the end-of-session digest (what the SessionEnd hook does)"
                    ).set_defaults(func=cmd_auto_session_summary)
+
+    ho = sub.add_parser("handoff", help="Save the state of unfinished work for the next session")
+    ho.add_argument("--goal", required=True)
+    ho.add_argument("--state", default="")
+    ho.add_argument("--next", action="append", default=[], help="Next step (repeatable, in order)")
+    ho.add_argument("--decision", action="append", default=[])
+    ho.add_argument("--failed", action="append", default=[], help="What did not work (repeatable)")
+    ho.add_argument("--files", nargs="*", default=[])
+    ho.add_argument("--task", default="")
+    ho.set_defaults(func=cmd_handoff)
+
+    sc = sub.add_parser("scope", help="When rules are shown: every session or with their topic")
+    sc.add_argument("scope", choices=["always", "topic"])
+    sc.add_argument("ids", nargs="+")
+    sc.set_defaults(func=cmd_scope)
+
+    uf = sub.add_parser("usefulness", help="What memory was shown, what was used, what it cost")
+    uf.add_argument("--days", type=int, default=30)
+    uf.set_defaults(func=cmd_usefulness)
+
+    vf = sub.add_parser("verify", help="Which entries talk about files or functions that no longer exist")
+    vf.add_argument("--repo-path", dest="repo_path", default="")
+    vf.set_defaults(func=cmd_verify)
+
+    im = sub.add_parser("import_native", help="Import Claude Code's own auto memory of this project")
+    im.add_argument("--folder", default="")
+    im.add_argument("--dry-run", dest="dry_run", action="store_true")
+    im.set_defaults(func=cmd_import_native)
 
     sn = sub.add_parser("snapshot", help="Write a consistent copy of the store to .snapshots/")
     sn.add_argument("--label", default="")

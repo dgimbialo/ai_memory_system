@@ -21,6 +21,12 @@ Usage (called by slash commands, not directly):
     python mem.py lint
     python mem.py wiki
     python mem.py ui [--port 5001]
+    python mem.py get <id> [<id> ...]
+    python mem.py handoff --goal "..." --state "..." --next "..." --next "..."
+    python mem.py scope always|topic <id> [<id> ...]
+    python mem.py usefulness [--days 30]
+    python mem.py verify
+    python mem.py import-native [--dry-run]
 
 Project resolution order (same as mcp_server.py):
   1. $AI_MEMORY_PROJECT env (explicit override)
@@ -162,6 +168,13 @@ def cmd_add(args):
     if args.tags:     extra += ["--tags"] + args.tags.split(",")
     if args.supersedes: extra += ["--supersedes"] + args.supersedes.split(",")
     if args.task:     extra += ["--task", args.task]
+    if args.tried:    extra += ["--tried"] + args.tried
+    if args.scope:    extra += ["--scope", args.scope]
+    if args.failed:
+        tags = args.tags.split(",") if args.tags else []
+        if args.tags:
+            del extra[extra.index("--tags"):extra.index("--tags") + 1 + len(tags)]
+        extra += ["--tags"] + tags + ["failed-attempt"]
     r = _run_json(["add_memory", "--type", args.type,
                    "--description", " ".join(args.description)] + extra)
     if r:
@@ -191,9 +204,100 @@ def cmd_stats(args):
 
 
 def cmd_session(args):
-    extra = []
-    if args.context: extra += ["--context", args.context]
-    return _run(["session_summary"] + extra)
+    from datetime import datetime
+    text = args.context or f"Session {datetime.now():%Y-%m-%d %H:%M}"
+    r = _run_json(["session_summary", "--description", text])
+    if r:
+        e = r.get("entry", {})
+        print(f"✅ Session summary [{e.get('id', '?')[:8]}] saved: {e.get('description', '')[:160]}")
+    return 0 if r else 1
+
+
+def cmd_get(args):
+    entries = _run_json(["list_memory"]) or []
+    for ref in args.ids:
+        hits = [e for e in entries if e.get("id", "").startswith(ref)]
+        if len(hits) != 1:
+            print(f"[{ref}] {'ambiguous' if hits else 'not found'}\n"); continue
+        e = hits[0]
+        _fmt_entry(e)
+        for label, key in (("cause", "cause"), ("fix", "fix"), ("task", "task"), ("branch", "branch")):
+            if e.get(key):
+                print(f"  {label}: {e[key]}")
+        for label, key in (("did not work", "tried"), ("decisions", "decisions")):
+            for item in e.get(key) or []:
+                print(f"  {label}: {item}")
+        print()
+    return 0
+
+
+def cmd_handoff(args):
+    extra = ["--goal", args.goal, "--state", args.state or "", "--task", args.task or ""]
+    for flag, items in (("--next", args.next), ("--decision", args.decision), ("--failed", args.failed)):
+        for i in items or []:
+            extra += [flag, i]
+    if args.files:
+        extra += ["--files"] + args.files.split(",")
+    r = _run_json(["handoff"] + extra)
+    if r:
+        print(f"✅ Hand-off [{r['entry']['id'][:8]}] saved: shown in full at the next session start"
+              + (f" (replaced {len(r['replaced'])} older)" if r.get("replaced") else ""))
+    return 0 if r else 1
+
+
+def cmd_scope(args):
+    r = _run_json(["scope", args.scope] + args.ids)
+    for x in r or []:
+        print(f"📌 [{x['id'][:8]}] scope={x['scope']}")
+    return 0 if r else 1
+
+
+_CHANNEL_NAMES = {"session": "session start", "prompt": "with a prompt", "file": "with a file",
+                  "query": "memory_query", "get": "memory_get"}
+
+
+def cmd_usefulness(args):
+    r = _run_json(["usefulness", "--days", str(args.days)])
+    if not r:
+        return 1
+    print(f"Memory usefulness, last {r['days']} days")
+    print(f"  {'channel':<15}{'times':>7}{'shown':>8}{'used':>7}{'same file':>11}{'useful':>9}{'~tokens':>10}")
+    for c in r["channels"]:
+        useful = f"{c['used_share'] * 100:.0f}%" if c["channel"] != "get" else "-"
+        print(f"  {_CHANNEL_NAMES[c['channel']]:<15}{c['times']:>7}{c['shown']:>8}{c['used']:>7}"
+              f"{c['touched']:>11}{useful:>9}{c['tokens']:>10}")
+    print(f"  useful overall: {r['useful_share'] * 100:.0f}%   tokens: ~{r['tokens']}   "
+          f"live entries surfaced: {r['live_surfaced']} of {r['live']}")
+    print(f"  recorded failures: {r['failed_attempts']}   knowledge cards: {r['cards']}   rejected: {r['rejected']}")
+    if r["noise"]:
+        print("  shown often, never used:")
+        for x in r["noise"][:5]:
+            print(f"    [{x['id']}] {x['shown']}x {x['description'][:100]}")
+    return 0
+
+
+def cmd_verify(args):
+    r = _run_json(["verify"])
+    if not r or r.get("error"):
+        print((r or {}).get("error", "failed")); return 1
+    print(f"Checked {r['checked']} entries against the project: {len(r['gone'])} talk about deleted files "
+          f"(hidden from the hooks), {len(r['changed'])} name functions that are not in the code now.")
+    for label, group in (("deleted", r["gone"]), ("not found", r["changed"])):
+        for i, names in list(group.items())[:15]:
+            print(f"  [{i[:8]}] {label}: {', '.join(names)}")
+    return 0
+
+
+def cmd_import_native(args):
+    r = _run_json(["import_native"] + (["--dry-run"] if args.dry_run else []))
+    if not r or r.get("error"):
+        print((r or {}).get("error", "failed")); return 1
+    print(f"Native Claude memory {r['folder']}" + ("  (dry run)" if r["dry_run"] else ""))
+    print(f"  added {len(r['added'])}, updated {len(r['updated'])}, already known {len(r['covered'])}, "
+          f"retired {len(r['retired'])}, unchanged {r['unchanged']}")
+    for c in r["covered"]:
+        print(f"    known: {c}")
+    return 0
 
 
 def cmd_list(args):
@@ -276,7 +380,8 @@ def cmd_supersede(args):
 
 
 def cmd_consolidate(args):
-    clusters = _run_json(["consolidation_candidates", "--min-entries", str(args.min)])
+    clusters = _run_json(["consolidation_candidates", "--min-entries", str(args.min)]
+                         + (["--file", args.file] if args.file else []))
     if not clusters:
         print("Nothing to consolidate: no file has enough un-carded entries."); return 0
     for c in clusters:
@@ -355,6 +460,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--files", default=None, help="comma-separated")
     a.add_argument("--functions", default=None, help="comma-separated")
     a.add_argument("--tags", default=None, help="comma-separated")
+    a.add_argument("--tried", action="append", default=[], help="what did not work (repeatable)")
+    a.add_argument("--failed", action="store_true", help="the whole entry is a failed attempt")
+    a.add_argument("--scope", default="", choices=["", "always", "topic"], help="when a rule is shown")
     a.set_defaults(func=cmd_add)
 
     r = sub.add_parser("recent", help="Recent entries")
@@ -411,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     cs = sub.add_parser("consolidate", help="Clusters ready for a knowledge card")
     cs.add_argument("--min", type=int, default=8)
+    cs.add_argument("--file", default="")
     cs.set_defaults(func=cmd_consolidate)
 
     mv = sub.add_parser("move", help="Move entries to another project store")
@@ -418,6 +527,31 @@ def build_parser() -> argparse.ArgumentParser:
     mv.set_defaults(func=cmd_move)
 
     sub.add_parser("snapshot", help="Snapshot the store now").set_defaults(func=cmd_snapshot)
+
+    gt = sub.add_parser("get", help="Full entries by id")
+    gt.add_argument("ids", nargs="+")
+    gt.set_defaults(func=cmd_get)
+
+    ho = sub.add_parser("handoff", help="Save unfinished work for the next session")
+    ho.add_argument("--goal", required=True); ho.add_argument("--state", default="")
+    ho.add_argument("--next", action="append", default=[]); ho.add_argument("--decision", action="append", default=[])
+    ho.add_argument("--failed", action="append", default=[]); ho.add_argument("--files", default="")
+    ho.add_argument("--task", default="")
+    ho.set_defaults(func=cmd_handoff)
+
+    sc = sub.add_parser("scope", help="When rules are shown")
+    sc.add_argument("scope", choices=["always", "topic"]); sc.add_argument("ids", nargs="+")
+    sc.set_defaults(func=cmd_scope)
+
+    uf = sub.add_parser("usefulness", help="What memory was shown and used")
+    uf.add_argument("--days", type=int, default=30)
+    uf.set_defaults(func=cmd_usefulness)
+
+    sub.add_parser("verify", help="Entries about code that no longer exists").set_defaults(func=cmd_verify)
+
+    im = sub.add_parser("import-native", help="Import Claude Code's own auto memory")
+    im.add_argument("--dry-run", dest="dry_run", action="store_true")
+    im.set_defaults(func=cmd_import_native)
 
     ui = sub.add_parser("ui", help="Start web dashboard")
     ui.add_argument("--port", type=int, default=5001)

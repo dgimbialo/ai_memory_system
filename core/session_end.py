@@ -16,6 +16,9 @@ sys.path.insert(0, str(ROOT))
 
 
 def main() -> None:
+    from core.hook_gate import skip_reason
+    if skip_reason():
+        return
     project = None
     argv = sys.argv[1:]
     for i, a in enumerate(argv):

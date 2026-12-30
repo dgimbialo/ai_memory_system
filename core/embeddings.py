@@ -22,7 +22,9 @@ Daemon
 Entry points that opt in with ``use_daemon(True)`` ask the local memory daemon
 to encode cache misses, so they never load a model themselves. Library use and
 tests stay self-contained. Without sentence-transformers everything falls back
-to a deterministic hashing vector.
+to a deterministic hashing vector, which is never cached on disk nor sent by
+the daemon: 663 such vectors once hid a month of entries from semantic search
+(the model had failed to load because the loader insisted on the network).
 """
 from __future__ import annotations
 
@@ -48,6 +50,9 @@ _MEM: Dict[str, tuple] = {}     # in-process memo: cache key -> vector
 _MEM_MAX = 20000
 _USE_DAEMON = False
 _LAST_USED = 0.0
+_HASH_DIM = 256                 # no real model used here has this size
+_FALLBACK_AT = 0.0              # when loading a model last failed
+_RETRY_LOAD_S = 300.0           # a failed load is tried again, not final
 
 
 def use_daemon(enabled: bool = True) -> None:
@@ -59,19 +64,23 @@ def use_daemon(enabled: bool = True) -> None:
 # ── models ───────────────────────────────────────────────────────────────────
 
 def _load_model(name: str):
-    global _BACKEND
+    global _BACKEND, _FALLBACK_AT
     with _LOCK:
         if name in _MODELS:
             return _MODELS[name]
-        if _BACKEND == "fallback":
+        if _BACKEND == "fallback" and time.time() - _FALLBACK_AT < _RETRY_LOAD_S:
             return None
         try:
             from sentence_transformers import SentenceTransformer  # type: ignore
-            _MODELS[name] = SentenceTransformer(name)
+            try:  # the copy on disk: no network, no waiting for a dead connection
+                _MODELS[name] = SentenceTransformer(name, local_files_only=True)
+            except Exception:
+                _MODELS[name] = SentenceTransformer(name)  # first use: download
             _BACKEND = "st"
         except Exception:
             if not _MODELS:
                 _BACKEND = "fallback"
+                _FALLBACK_AT = time.time()
             return None
         return _MODELS[name]
 
@@ -95,7 +104,7 @@ def models_loaded() -> List[str]:
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[Ѐ-ӿ]+")
 
 
-def _hash_embed(text: str, dim: int = 256) -> List[float]:
+def _hash_embed(text: str, dim: int = _HASH_DIM) -> List[float]:
     vec = [0.0] * dim
     tokens = _TOKEN_RE.findall((text or "").lower())
     if not tokens:
@@ -128,6 +137,8 @@ def _disk() -> Optional[sqlite3.Connection]:
         if str(p) not in _DISK_READY:
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("CREATE TABLE IF NOT EXISTS emb (k TEXT PRIMARY KEY, v BLOB NOT NULL, ts INTEGER)")
+            # heal caches that an older version filled with fallback vectors
+            con.execute("DELETE FROM emb WHERE length(v)=?", (_HASH_DIM * 4,))
             _DISK_READY.add(str(p))
         con.execute("PRAGMA synchronous=OFF")
         return con
@@ -149,6 +160,8 @@ def _disk_get(keys: Sequence[str]) -> Dict[str, tuple]:
             chunk = list(keys[i:i + 500])
             q = "SELECT k, v FROM emb WHERE k IN (%s)" % ",".join("?" * len(chunk))
             for k, blob in con.execute(q, chunk):
+                if len(blob) == _HASH_DIM * 4:
+                    continue
                 a = array("f")
                 a.frombytes(blob)
                 out[k] = tuple(a)
@@ -194,7 +207,7 @@ def _encode_remote(model_name: str, texts: List[str]) -> Optional[List[tuple]]:
         vecs = daemon_client.embed(model_name, texts)
     except Exception:
         return None
-    if not vecs or len(vecs) != len(texts):
+    if not vecs or len(vecs) != len(texts) or any(len(v) == _HASH_DIM for v in vecs):
         return None
     return [tuple(v) for v in vecs]
 
@@ -214,8 +227,14 @@ def _encode(model_name: str, texts: List[str], allow_remote: bool) -> tuple:
 
 
 def encode_raw(model_name: str, texts: List[str]) -> List[tuple]:
-    """Encode locally with no caching (the daemon's own entry point)."""
+    """Encode locally with no caching."""
     return _encode(model_name, texts, allow_remote=False)[0]
+
+
+def encode_real(model_name: str, texts: List[str]) -> Optional[List[tuple]]:
+    """Encode for another process: None instead of fallback vectors."""
+    vecs, real = _encode(model_name, texts, allow_remote=False)
+    return vecs if real else None
 
 
 def _embed_many(model_name: str, texts: List[str]) -> List[tuple]:
@@ -235,7 +254,7 @@ def _embed_many(model_name: str, texts: List[str]) -> List[tuple]:
                 _disk_put(fresh)
         if len(_MEM) > _MEM_MAX:
             _MEM.clear()
-        _MEM.update({k: out[k] for k in missing})
+        _MEM.update({k: out[k] for k in missing if len(out[k]) != _HASH_DIM})
     return [out[k] for k in keys]
 
 

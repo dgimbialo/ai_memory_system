@@ -56,6 +56,7 @@ def entry_text(e: Dict[str, Any]) -> str:
         (e.get("cause") or "")[:400],
         (e.get("fix") or "")[:700],
         " ".join(e.get("decisions") or [])[:300],
+        " ".join(e.get("tried") or [])[:300],
     ]))
 
 
@@ -70,6 +71,7 @@ def entry_tokens(e: Dict[str, Any]) -> List[str]:
     desc = tokenize(e.get("description") or "")
     body = tokenize(" ".join([e.get("cause") or "", e.get("fix") or "",
                               " ".join(e.get("decisions") or []),
+                              " ".join(e.get("tried") or []),
                               " ".join(t for t in (e.get("tags") or []) if ":" not in t)]))
     return sym * 3 + desc * 2 + body
 
@@ -133,6 +135,8 @@ def _index(entries: Sequence[Dict[str, Any]], semantic: bool) -> Tuple[BM25, Opt
         try:
             from .embeddings import embed_passages
             vecs = embed_passages(texts)
+            if len({len(v) for v in vecs}) > 1:
+                raise ValueError("vectors of different models")  # lexical leg only, for now
             try:
                 import numpy as np  # type: ignore
                 mat = np.asarray(vecs, dtype="float32")
@@ -142,7 +146,8 @@ def _index(entries: Sequence[Dict[str, Any]], semantic: bool) -> Tuple[BM25, Opt
             mat = None
     if len(_INDEX) > 24:
         _INDEX.clear()
-    _INDEX[sig] = (bm, mat)
+    if mat is not None or not semantic:   # a missing model may come back
+        _INDEX[sig] = (bm, mat)
     return bm, mat
 
 

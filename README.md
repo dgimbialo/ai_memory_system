@@ -30,14 +30,14 @@ AI agents start every new chat session with a **blank slate** — no memory of d
 │  VS Code (Copilot Agent mode)    │  │  Claude Code / Cursor / VS 2022+     │
 │                                  │  │                                      │
 │  SessionStart hook               │  │  mcp_server.py (stdio JSON-RPC 2.0)  │
-│    └─► context_injector.py       │  │   11 tools: memory_query, memory_add,│
-│        injects memory summary    │  │    memory_confirm, memory_reject,    │
-│                                  │  │    memory_recent, memory_conflicts,  │
-│  PostToolUse hook                │  │    memory_stats                      │
-│    └─► hook_handler.py           │  │                                      │
-│        auto-saves memory entry   │  │  .claude SessionStart hook           │
-│                                  │  │    └─► context_injector.py --plain   │
-│  copilot-instructions.md         │  │        injects memory summary        │
+│    └─► context_injector.py       │  │   13 tools: memory_query, memory_get,│
+│        injects memory summary    │  │    memory_add, memory_handoff, ...   │
+│                                  │  │  .claude hooks                       │
+│  PostToolUse hook                │  │    SessionStart     summary, hand-off│
+│    └─► hook_handler.py           │  │    UserPromptSubmit recall per prompt│
+│        auto-saves memory entry   │  │    PreToolUse       recall per file  │
+│                                  │  │    SessionEnd       session digest   │
+│  copilot-instructions.md         │  │                                      │
 │    └─ instructs agent to record  │  │  /mem* global slash commands         │
 └───────────────┬──────────────────┘  └───────────────────┬──────────────────┘
                 ▼                                         ▼
@@ -58,11 +58,13 @@ One installation (e.g. `D:\ai_memory_system`) serves **all** your projects — e
 
 **Memory daemon.** `server.py` is both the dashboard and a background daemon (`--daemon`, started on demand by the hooks). It keeps the embedding models warm, serves hybrid recall to the per-prompt hook (`/api/recall`), encodes cache misses for CLI and MCP processes (`/api/embed`), warms the embedding cache and runs store maintenance on a timer. Clients fall back to local work when it is not running.
 
-**Two embedding roles, cached on disk.** `multilingual-e5-small` ranks search and recall (cross-lingual: a Ukrainian prompt finds English entries); `all-MiniLM-L6-v2` stays in charge of dedup/conflict thresholds, which were calibrated on its score distribution. All vectors are persisted in `data/embeddings.db`, so a fresh process never re-encodes a store.
+**Two embedding roles, cached on disk.** `multilingual-e5-small` ranks search and recall (cross-lingual: a Ukrainian prompt finds English entries); `all-MiniLM-L6-v2` stays in charge of dedup/conflict thresholds, which were calibrated on its score distribution. All vectors are persisted in `data/embeddings.db`, so a fresh process never re-encodes a store. Hashing-fallback vectors (no model available) are never persisted or sent by the daemon; ones left by older versions are removed on open.
 
 **Hybrid search.** BM25 over symbols (x3), description (x2) and body, fused with the semantic leg (`core/search.py`). The same ranking serves `query_memory`, the recall hook and the daemon.
 
-**Per-prompt recall rules.** A lexical match (two or more rare query terms) is shown in full, up to 3 entries. A semantic-only match needs a prompt with real content and is limited to 3 one-liners. Nothing is repeated within a session, and a per-project rate limit stops automated loops from re-reading the same memories.
+**Per-prompt recall rules.** A lexical match (two or more rare query terms) is shown in full, up to 3 entries. A semantic-only match needs a prompt with real content and a similarity of at least 0.83, and is limited to 3 one-liners. Up to two topic rules come along. Nothing is repeated within a session, and a per-project rate limit stops automated loops from re-reading the same memories.
+
+**What recall leaves out, and what it puts first.** A message the harness sends on its own (a background-task notification, a system reminder) is not a prompt: nothing is recalled for it. An entry that was rejected (confidence under 0.2, which decay alone never reaches) is not volunteered, a rule always is; it stays searchable. A prompt that names a task (`#1145`, `SS-809`, a journal record `P0003`) gets the entries filed under that task first, newest first, whatever words they share with it. An entry tagged `failed-attempt` is shown with the mark "TRIED, DID NOT WORK", so that what was tried and dropped is not tried again.
 
 **Knowledge layer.**
 - `rule` type and pinning: standing instructions are shown first at every session start and never decay or get archived. Descriptions starting with `RULE`, `USER RULE`, `ПРАВИЛО` and similar are pinned automatically.
@@ -70,7 +72,25 @@ One installation (e.g. `D:\ai_memory_system`) serves **all** your projects — e
 - Branch and commit are stamped on every entry; recall flags knowledge that comes from another, unmerged branch.
 - `task`: ticket references (`#1145`, `SS-809`) are extracted or set explicitly; `/memtask` prints the timeline of a task.
 - Session digest: a `SessionEnd` hook writes the hand-off note that the next session sees as "Last session".
-- Knowledge cards: `/memconsolidate` lists per-file clusters and the agent distils each into one card (`summarizes`); source entries stay searchable but leave the session start.
+- Knowledge cards: `/memconsolidate` lists per-file clusters and the agent distils each into one card (`summarizes`); source entries stay searchable but the hooks show the card instead. The agent is asked for the most overdue card once a day at session start, and when it saves the 12th entry about a file it has just worked on.
+
+**Memory at the moment of the edit.** A `PreToolUse` hook (`core/file_recall.py`) looks up the file an agent is about to read or change (also a file named in a shell command) and adds at most three short entries about it: its knowledge card, its rules, failed attempts, then what fits the current prompt best. Each file is looked up once per session; a later edit adds only entries about the very function being changed. No model is loaded, a call takes about 0.1-0.2 s.
+
+**Rules by topic.** A rule is either `always` (language, commits, safety: shown at every session start) or `topic` (one window, file, feature or task: shown when a prompt or a file touches it). Without an explicit scope a rule tied to files or a task is a topic rule. Set it with `scope` in `memory_add`/`memory_pin` or `mem.py scope always|topic <ids>`. A store with up to 12 rules also shows the ones without an explicit scope.
+
+**Index first, details later.** `memory_query` returns the best match in detail and the others as one line each; `memory_get` opens the entries that matter.
+
+**Hand-off between sessions.** `/memhandoff` (tool `memory_handoff`) stores goal, state, next steps, decisions and dead ends. The next session start shows the note in full once, later ones as a single line. When the context of a session passes 300k and 600k tokens the agent is told once that a hand-off would pay.
+
+**Failures are knowledge.** `tried` lists what did not work on the way to a fix; `failed=true` marks an entry that is a dead end as a whole. Both are shown as "did not work".
+
+**Verification against the code.** In the background (`core/verify.py`) entries are checked against the project: when git shows that all files of an entry were deleted, the hooks stop volunteering it; functions that are no longer found are marked in search results. Entries are not modified, `/memverify` runs the check at once.
+
+**One memory instead of two.** Claude Code's own auto memory (`~/.claude/projects/<folder>/memory/*.md`) is imported into the store and kept in step by the daemon: new notes are added, changed ones updated, deleted ones retired, already known ones linked. The native files are never touched. `/memimport` does it on demand.
+
+**Is it useful?** Every channel logs which entries it showed and how large the text was. `/memuse` and the dashboard panel compare that with what was opened, confirmed, corrected or worked on within a day, and list the entries that are shown often and never used.
+
+**Headless runs stay silent.** The hooks do nothing in `claude -p` / Agent SDK runs (`CLAUDE_CODE_ENTRYPOINT=sdk-*`). `AI_MEMORY_HEADLESS=1` turns them on for a job that wants them, `AI_MEMORY_DISABLE=1` turns them off anywhere.
 
 **Project resolution.** `core/project_resolve.py` maps a working directory to a store for both the MCP server and the CLI: a registered project that contains it, else its git root, auto-provisioned on first use. Nothing falls into a shared "default" store silently any more.
 
@@ -79,8 +99,8 @@ One installation (e.g. `D:\ai_memory_system`) serves **all** your projects — e
 ### Capture & recall
 - **SessionStart injection** — a relevance-first memory summary (key decisions → high-confidence entries → unstable surfaces → recent activity → open conflicts) is injected into every new agent session, both in VS Code Copilot and in Claude Code; every injection is logged as a *read* so the read/write balance is measurable
 - **PostToolUse hook** (VS Code) — deterministically records a memory entry after every file write
-- **MCP server** — 11 tools (`memory_query/add/confirm/reject/recent/conflicts/stats/resolve/pin/task/consolidate`) over stdio JSON-RPC 2.0 for Claude Code, Cursor, VS Code, VS 2022/2026
-- **Slash commands** — 19 global `/mem*` commands available in any Claude Code chat
+- **MCP server**: 13 tools (`memory_query/get/add/confirm/reject/recent/conflicts/stats/resolve/pin/task/consolidate/handoff`) over stdio JSON-RPC 2.0 for Claude Code, Cursor, VS Code, VS 2022/2026
+- **Slash commands**: 23 global `/mem*` commands available in any Claude Code chat
 - **Per-prompt recall** — a `UserPromptSubmit` hook surfaces the few memories relevant to each prompt, in any language
 - **Hybrid search** — BM25 + multilingual embeddings; ranking blends 90% relevance with 10% decayed confidence, ties break by recency, superseded entries are excluded
 
@@ -321,7 +341,7 @@ python D:\ai_memory_system\connect.py --all
 
 This creates/updates:
 - `.mcp.json` — Claude Code + VS 2022/2026 config (both `mcpServers` and `servers` keys)
-- `.claude/settings.json` — Claude Code **SessionStart hook** (memory summary injected into every new session)
+- `.claude/settings.json`: Claude Code hooks: `SessionStart` (summary and hand-off), `UserPromptSubmit` (recall per prompt), `PreToolUse` (recall per file), `SessionEnd` (digest)
 - `.cursor/mcp.json` — Cursor config
 - `.vscode/mcp.json` — VS Code config
 - `%APPDATA%\Microsoft\VisualStudio\globalMcpServers.json` — VS global config (applies to all solutions)
@@ -331,7 +351,7 @@ Every connect registers the project in `data/connected_projects.json`, so a late
 
 **Local configs stay out of git.** The MCP and hook configs contain absolute paths of your machine. In a git repo, `connect.py` adds every such file that git does not already ignore to `.git/info/exclude` (local to your clone, never committed). A file that is already tracked cannot be hidden this way: connect prints a warning with the `git rm --cached` command instead of touching it. Use `--no-git-exclude` to skip this step.
 
-Then **reload your IDE** — the agent now has 11 memory tools available.
+Then **reload your IDE**: the agent now has 13 memory tools available.
 
 ### The feedback loop, closed automatically
 
@@ -364,6 +384,10 @@ Inside any agent chat, use these slash commands:
 | `/mempin <id> [--unpin]` | Pin a memory: always injected, never decays |
 | `/memsupersede <old> <new>` | Mark an entry as replaced by a newer one |
 | `/memconsolidate` | Distil big per-file clusters into knowledge cards |
+| `/memhandoff` | Save unfinished work; a new session continues from it |
+| `/memuse [--days N]` | What memory was shown, what was used, what it cost |
+| `/memverify` | Entries about files or functions that no longer exist |
+| `/memimport [--dry-run]` | Import Claude Code's own auto memory |
 | `/memsession` | Create a session summary |
 
 All commands work **offline** — no external APIs, pure local Python + embeddings.
@@ -405,7 +429,7 @@ Creates inside `C:\Projects\MyApp`:
 
 At the start of every agent session (VS Code hook protocol, or `--format plain` for the Claude Code hook), the agent receives a relevance-first summary — durable knowledge before recency:
 ```
-## Project Memory — my_app  (2026-09-15 10:08 UTC)
+## Project Memory: my_app  (2026-09-15 10:08 UTC)
 ### Key Decisions
 - [aa11bb22] (decision, conf=0.75, active) Use PostgreSQL for the primary store → db/schema.sql [2026-08-02]
 ### High-Confidence Memories
@@ -523,11 +547,13 @@ ai_memory_system/
 │       └── record-memory.prompt.md
 ├── .claude/
 │   └── launch.json           # Claude Code preview server config
-├── tests/                    # 98 tests
+├── tests/                    # 245 tests
 │   ├── test_conflict_resolver.py
 │   ├── test_decay.py         # incl. activity-relative aging, dormant freeze, usage bonus
 │   ├── test_deduplicator.py
 │   ├── test_pack2.py         # birth-by-type, conflict caps, fast triage, same-files dedup
+│   ├── test_pack3.py, test_pack4.py, test_connect_git_exclude.py
+│   ├── test_pack5.py         # memory per file, rule scopes, hand-off, verification, usefulness
 │   └── test_revert_detector.py  # incl. hotspot + small-project guards
 ├── bootstrap.py              # one-time setup: creates data/ structure
 ├── run.py                    # memory CLI (local)
@@ -562,6 +588,8 @@ ai_memory_system/
   "required_by":     ["other_entry_id"],
   "test_ids":        ["test_my_feature"],
   "conflicts_with":  ["other_entry_id"],
+  "tried":           ["what did not work, and why"],
+  "scope":           "always | topic (rules only; empty = derived)",
   "tags":            ["agent", "auto", "project:my_app"]
 }
 ```
@@ -653,6 +681,15 @@ AI-агенти починають кожну нову сесію з **чист�
 - **Демон**: `server.py` тримає моделі прогрітими, обслуговує пригадування на кожен промпт і фонове обслуговування; запускається хуками за потреби.
 - **Гібридний пошук**: BM25 плюс багатомовна модель `multilingual-e5-small`. Український промпт знаходить англомовні записи.
 - **Шар знань**: тип `rule` і закріплення (правила завжди в сесії, не старіють), `supersedes` (ланцюжки виправлень), гілка і коміт на кожному записі, задачі (`/memtask`), авто-підсумок сесії, картки знань (`/memconsolidate`).
+- **Пам'ять біля файлу**: перед читанням чи правкою файлу агент бачить до 3 коротких записів саме про нього (картку знань, правила, невдалі спроби, решту за поточним запитом), раз на сесію.
+- **Правила за темою**: загальні (`always`) показуються завжди, решта (`topic`) разом із запитом чи файлом, якого стосуються.
+- **Спершу список, потім деталі**: `memory_query` дає короткий перелік, `memory_get` відкриває потрібне.
+- **Передача між сесіями**: `/memhandoff` зберігає мету, стан, наступні кроки; нова сесія продовжує з цього місця.
+- **Невдалі спроби**: `tried` і `failed` зберігають те, що не спрацювало.
+- **Звірка з кодом**: записи про видалені файли більше не пропонуються самі (`/memverify`).
+- **Одна пам'ять замість двох**: власні нотатки Claude Code імпортуються автоматично (`/memimport`).
+- **Чи корисна пам'ять**: `/memuse` і панель у дашборді показують, що показано, що використано і скільки це коштувало токенів.
+- **Автоматичні запуски** (`claude -p`) хуки не чіпають; `AI_MEMORY_HEADLESS=1` вмикає, `AI_MEMORY_DISABLE=1` вимикає будь-де.
 - **Визначення проекту**: за робочою папкою (зареєстрований проект або корінь git), нічого не потрапляє в спільне сховище мовчки.
 
 ### Ключові можливості (Key Features)
@@ -829,7 +866,7 @@ python D:\ai_memory_system\connect.py --all
 
 Конфіги містять абсолютні шляхи вашої машини, тому в git-репозиторії `connect.py` сам додає їх у `.git/info/exclude` (локальний файл, у коміти не потрапляє), якщо git їх ще не ігнорує. Файл, який уже відстежується, так не сховати: про нього виводиться попередження з командою `git rm --cached`. Вимкнути крок: `--no-git-exclude`.
 
-Потім перезавантажте IDE — агент матиме доступ до 11 інструментів пам'яті.
+Потім перезавантажте IDE: агент матиме доступ до 13 інструментів пам'яті.
 
 **Слеш-команди в чаті агента:**
 - `/mem <query>` — семантичний пошук
@@ -837,7 +874,9 @@ python D:\ai_memory_system\connect.py --all
 - `/memrecent` — останні записи
 - `/memconflicts` — невирішені конфлікти
 - `/memstats` — статистика сховища
-- і ще 10 команд для підтримки та оперування пам'яттю
+- `/memhandoff`: передати роботу новій сесії
+- `/memuse`: чи корисна пам'ять
+- і ще 15 команд для підтримки та оперування пам'яттю
 
 ### Інтеграція VS Code (VS Code Integration)
 

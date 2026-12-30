@@ -23,7 +23,7 @@ PORT = int(os.environ.get("AI_MEMORY_PORT", "5001"))
 BASE = f"http://127.0.0.1:{PORT}"
 # Bump when the daemon's HTTP contract changes: an older running daemon is
 # asked to exit and a fresh one is spawned from the current code.
-API_VERSION = 2
+API_VERSION = 3
 
 _STATE_FILE = ROOT / "data" / "daemon.json"
 _SPAWN_STAMP = ROOT / "data" / "daemon.spawn"
@@ -65,7 +65,10 @@ def health(timeout: float = 0.6) -> bool:
         info = _request("/api/health", timeout=timeout)
     except Exception:
         return False
-    if int(info.get("api_version") or 0) != API_VERSION:
+    running = int(info.get("api_version") or 0)
+    if running > API_VERSION:
+        return False  # this process is the stale one: leave the daemon alone
+    if running != API_VERSION:
         try:  # stale code: retire it, the next call spawns a fresh one
             _request("/api/shutdown", payload={}, timeout=1.0)
         except Exception:

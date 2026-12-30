@@ -121,16 +121,20 @@ def _connect_claude_code(project: Path, python_exe: str, slug: str) -> List[str]
 
     hooks = settings.setdefault("hooks", {})
 
-    def _ensure_hook(event: str, cmd: str) -> bool:
+    def _ensure_hook(event: str, cmd: str, matcher: str = "", timeout: int = 0) -> bool:
         groups = hooks.setdefault(event, [])
-        present = any(
-            h.get("command") == cmd
-            for grp in groups if isinstance(grp, dict)
-            for h in grp.get("hooks", []) if isinstance(h, dict)
-        )
-        if not present:
-            groups.append({"hooks": [{"type": "command", "command": cmd}]})
-        return not present
+        for grp in groups:
+            if isinstance(grp, dict) and any(
+                    isinstance(h, dict) and h.get("command") == cmd for h in grp.get("hooks", [])):
+                if matcher and grp.get("matcher") != matcher and len(grp["hooks"]) == 1:
+                    grp["matcher"] = matcher   # our own group, the tool list grew
+                    return True
+                return False
+        hook: Dict[str, Any] = {"type": "command", "command": cmd}
+        if timeout:
+            hook["timeout"] = timeout
+        groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [hook]})
+        return True
 
     added_session = _ensure_hook("SessionStart", hook_cmd)
 
@@ -145,7 +149,15 @@ def _connect_claude_code(project: Path, python_exe: str, slug: str) -> List[str]
     end_cmd = f'"{python_exe}" "{session_end}" --project {slug}'
     added_end = _ensure_hook("SessionEnd", end_cmd)
 
-    if added_session or added_recall or added_end:
+    # Memory at the moment of the edit: 1-3 entries about the file being read
+    # or changed, once per file and session (no model load, ~0.1 s).
+    sys.path.insert(0, str(ROOT))
+    from core.file_recall import MATCHER
+    file_hook = ROOT / "core" / "file_recall.py"
+    file_cmd = f'"{python_exe}" "{file_hook}" --project {slug}'
+    added_file = _ensure_hook("PreToolUse", file_cmd, matcher=MATCHER, timeout=5)
+
+    if added_session or added_recall or added_end or added_file:
         _write_json(settings_path, settings)
         parts = []
         if added_session:
@@ -154,6 +166,8 @@ def _connect_claude_code(project: Path, python_exe: str, slug: str) -> List[str]
             parts.append("per-prompt recall")
         if added_end:
             parts.append("session digest")
+        if added_file:
+            parts.append("memory per file")
         results.append(f"Claude hook  → {settings_path}  (added: {', '.join(parts)})")
     else:
         results.append(f"Claude hook  → {settings_path}  (already configured)")

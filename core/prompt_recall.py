@@ -51,6 +51,9 @@ def _score(entry: dict, q: set) -> tuple:
 
 
 def main() -> None:
+    from core.hook_gate import skip_reason
+    if skip_reason():
+        sys.exit(0)
     for _s in (sys.stdout, sys.stderr):
         try:
             _s.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
@@ -88,6 +91,17 @@ def main() -> None:
             text = ""
     if text:
         print(text)
+    try:  # long session: tell the agent once that a hand-off pays off
+        from core.handoff import nudge
+        from core.recall import is_harness_message
+        from core.storage import Storage, has_store
+        d = DATA_DIR / "projects" / project.strip().lower().replace(" ", "_") if project else DATA_DIR
+        if not is_harness_message(prompt) and has_store(d):
+            line = nudge(Storage(d), session_id, str(data.get("transcript_path") or ""))
+            if line:
+                print(line)
+    except Exception:
+        pass
     sys.exit(0)
 
 

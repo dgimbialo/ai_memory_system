@@ -233,6 +233,71 @@ function renderStatusChart(byStatus) {
   });
 }
 
+// ── Usefulness: what the memory showed, what was used, what it cost ───────────
+const CHANNELS = ['session', 'prompt', 'file', 'query', 'get'];
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+const num = n => String(n ?? 0).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0');
+const pct = x => `${Math.round((x || 0) * 100)}%`;
+
+function renderUsefulness(r) {
+  const tiles = document.getElementById('useTiles');
+  tiles.replaceChildren(...[
+    ['use.share',    pct(r.useful_share)],
+    ['use.tokens',   `~${num(r.tokens)}`],
+    ['use.surfaced', `${num(r.live_surfaced)} / ${num(r.live)}`],
+    ['use.failed',   num(r.failed_attempts)],
+    ['use.cards',    num(r.cards)],
+  ].map(([key, value]) => {
+    const box = el('div', 'use-tile');
+    box.append(el('div', 'use-value', value), el('div', 'use-label', t(key)));
+    return box;
+  }));
+
+  const table = document.getElementById('useTable');
+  const head = el('tr');
+  ['use.channel', 'use.times', 'use.shown', 'use.used', 'use.touched', 'use.share', 'use.tokens']
+    .forEach(k => head.append(el('th', '', t(k))));
+  const rows = CHANNELS.map(name => {
+    const c = r.channels.find(x => x.channel === name) || {};
+    const tr = el('tr');
+    tr.append(el('td', '', t(`use.ch.${name}`)));
+    [num(c.times), num(c.shown), name === 'get' ? '-' : num(c.used), name === 'get' ? '-' : num(c.touched)]
+      .forEach(v => tr.append(el('td', 'n', v)));
+    const share = el('td', 'n');
+    if (name === 'get' || !c.shown) share.textContent = '-';
+    else {
+      const bar = el('span', 'use-bar'); const fill = el('i');
+      fill.style.width = pct(c.used_share); bar.append(fill);
+      share.append(bar, el('span', '', pct(c.used_share)));
+    }
+    tr.append(share, el('td', 'n', c.measured ? `~${num(c.tokens)}` : '-'));
+    return tr;
+  });
+  table.replaceChildren(head, ...rows);
+
+  const lists = document.getElementById('useLists');
+  lists.replaceChildren(...[['use.best', r.best], ['use.noise', r.noise]].filter(([, l]) => l?.length).map(([key, list]) => {
+    const box = el('div', 'use-list'); box.append(el('h4', '', t(key)));
+    list.slice(0, 5).forEach(x => {
+      const p = el('p'); p.append(el('code', '', x.id), ` ${x.description} `);
+      p.append(el('span', 'use-count', key === 'use.best' ? `${x.used} / ${x.shown}` : `${x.shown}×`));
+      box.append(p);
+    });
+    return box;
+  }));
+}
+
+async function loadUsefulness() {
+  const days = document.getElementById('useDays').value;
+  renderUsefulness(await API.get('usefulness', API.withProject({ days })));
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function loadAndRender() {
   try {
@@ -244,10 +309,15 @@ async function loadAndRender() {
     if (stats.confidence_histogram)   renderConfidenceChart(stats.confidence_histogram);
     if (stats.top_tags?.length)       renderTagsChart(stats.top_tags);
     if (stats.by_status)              renderStatusChart(stats.by_status);
+    await loadUsefulness();
   } catch (err) {
     toast(`Dashboard error: ${err.message}`, 'error');
   }
 }
 
-export function initDashboard()    { loadAndRender(); }
+export function initDashboard() {
+  document.getElementById('useDays').onchange = () =>
+    loadUsefulness().catch(err => toast(`Dashboard error: ${err.message}`, 'error'));
+  loadAndRender();
+}
 export function refreshDashboard() { loadAndRender(); }

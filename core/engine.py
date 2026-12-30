@@ -20,6 +20,9 @@ LOG_FILE = "activity_log.json"
 FILE_SUMMARIES_FILE = "file_summaries.json"
 
 
+NATIVE_TAG = "native-memory"   # entries imported by native_memory.py
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -270,7 +273,7 @@ class MemoryEngine:
         data = self.storage.read(CONFLICTS_FILE, default=[])
         return data if isinstance(data, list) else []
 
-    def _log(self, action: str, affected: List[str], reason: str) -> None:
+    def _log(self, action: str, affected: List[str], reason: str, **extra: Any) -> None:
         self.storage.append_log(
             LOG_FILE,
             {
@@ -278,6 +281,7 @@ class MemoryEngine:
                 "action": action,
                 "affected": affected,
                 "reason": reason,
+                **extra,
             },
         )
 
@@ -303,8 +307,11 @@ class MemoryEngine:
     _AUTO_MERGE_SIM: float = 0.95
 
     # ---------- public API ----------
-    def add_memory(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate, append, run conflict detection, refresh wiki."""
+    def add_memory(self, payload: Dict[str, Any], detect_conflicts: bool = True) -> Dict[str, Any]:
+        """Validate, append, run conflict detection, refresh wiki.
+
+        ``detect_conflicts=False`` is for bulk imports whose duplicates were
+        already sorted out by the caller."""
         # Extract depends_on before building MemoryEntry so we can process
         # them via DependencyGraph.add_link (which also updates required_by).
         raw_depends_on: List[str] = list(
@@ -404,14 +411,14 @@ class MemoryEngine:
         # entry is a near-copy of its relatives by construction, so checking it
         # re-mints duplicate conflicts and feeds the merge loop its own output
         # (a real store exploded 42 -> 978 entries before this guard existed).
-        if (getattr(self, "_auto_merging", False)
+        if (not detect_conflicts or getattr(self, "_auto_merging", False)
                 or "session-summary" in entry.tags or entry.summarizes):
             # merge output, session digests and knowledge cards are derived
             # from existing entries - comparing them back is pure noise
             conflicts = []
         else:
             existing_entries = [x for x in existing_entries if x.id not in superseded_ids]
-            conflicts = find_conflicts_for(entry, existing_entries)
+            conflicts = find_conflicts_for(entry, [x for x in existing_entries if NATIVE_TAG not in x.tags])
             conflicts.sort(key=lambda c: float(getattr(c, "similarity", 0.0)), reverse=True)
             conflicts = conflicts[: self._MAX_NEW_CONFLICTS_PER_ADD]
         conflict_dicts = self._read_conflicts()
@@ -986,6 +993,54 @@ class MemoryEngine:
         self._log("pin" if pinned else "unpin", [eid], "pinned" if pinned else "unpinned")
         return {"id": eid, "pinned": pinned}
 
+    def set_scope(self, ref: str, scope: str) -> Dict[str, Any]:
+        """When a rule is shown: 'always' (every session) or 'topic'."""
+        if scope not in ("always", "topic"):
+            raise ValueError("scope must be 'always' or 'topic'")
+        eid = self.resolve_id(ref)
+        self.update_fields(eid, {"scope": scope})
+        self._log("set_scope", [eid], f"scope -> {scope}")
+        return {"id": eid, "scope": scope}
+
+    def update_fields(self, entry_id: str, fields: Dict[str, Any]) -> bool:
+        """Overwrite plain fields of one entry; False when it does not exist."""
+        memory = self._read_memory()
+        for e in memory:
+            if e.get("id") == entry_id:
+                e.update(fields)
+                self.storage.write(MEMORY_FILE, memory)
+                return True
+        return False
+
+    def most_similar(self, entry: MemoryEntry, existing: List[MemoryEntry]) -> Optional[tuple]:
+        """(id, similarity) of the entry whose description is closest."""
+        if not existing:
+            return None
+        from .embeddings import cosine, embed_batch
+        vecs = embed_batch([entry.description] + [x.description for x in existing])
+        best = max(range(len(existing)), key=lambda i: cosine(vecs[0], vecs[i + 1]))
+        return existing[best].id, float(cosine(vecs[0], vecs[best + 1]))
+
+    # ---------- hand-off ----------
+
+    def save_handoff(self, **kw: Any) -> Dict[str, Any]:
+        """Store the state of unfinished work for the next session.
+
+        A newer hand-off replaces the older one of the same stream: the same
+        task when one is given, otherwise the same branch."""
+        from . import handoff
+        payload = handoff.build_payload(**kw)
+        result = self.add_memory(payload)
+        new = result["entry"]
+        old = [e["id"] for e in handoff.live_notes(self._read_memory())
+               if e["id"] != new["id"]
+               and (e.get("task") or "").lower() == (new.get("task") or "").lower()
+               and (new.get("task") or e.get("branch") == new.get("branch"))]
+        for i in old:
+            self.supersede(i, new["id"], reason="newer hand-off")
+        self._log("handoff", [new["id"]], "hand-off saved: " + new["description"][:120])
+        return {"entry": new, "replaced": old}
+
     def move_entries(self, refs: List[str], target_data_dir) -> Dict[str, Any]:
         """Relocate entries into another project store (ids are preserved).
 
@@ -1037,12 +1092,45 @@ class MemoryEngine:
 
     # ---------- consolidation (knowledge cards) ----------
 
-    def consolidation_candidates(self, min_entries: int = 8, max_clusters: int = 6) -> List[Dict[str, Any]]:
+    _CLUSTER_MAX: int = 40   # entries one card can sensibly digest
+
+    def uncarded_count(self, files: List[str], memory: Optional[List[Dict[str, Any]]] = None) -> Dict[str, int]:
+        """file -> number of live entries no knowledge card covers yet."""
+        skip = {"archived", "card", "carded", "session-summary", "pinned"}
+        out = {f: 0 for f in files if f}
+        for e in (self._read_memory() if memory is None else memory):
+            if (e.get("status") in ("active", "conflict") and e.get("type") != "rule"
+                    and not (skip & set(e.get("tags") or []))):
+                for f in set(e.get("files") or []):
+                    if f in out:
+                        out[f] += 1
+        return out
+
+    def card_due(self, files: Optional[List[str]] = None, min_entries: int = 8) -> Optional[Dict[str, Any]]:
+        """The file most in need of a card (among ``files`` when given)."""
+        memory = self._read_memory()
+        if files is None:
+            files = list({f for e in memory for f in e.get("files") or []})
+        counts = self.uncarded_count(files, memory)
+        if not counts:
+            return None
+        f, n = max(counts.items(), key=lambda kv: kv[1])
+        return {"file": f, "count": n} if n >= min_entries else None
+
+    def consolidation_candidates(self, min_entries: int = 8, max_clusters: int = 6,
+                                 file: str = "") -> List[Dict[str, Any]]:
         """Clusters of entries about one file that have grown large enough to be
         distilled into a single knowledge card (written by the agent, via
-        add_memory(..., summarizes=[ids])). Carded entries are not offered again."""
+        add_memory(..., summarizes=[ids])). Carded entries are not offered again.
+        ``file`` narrows the answer to one file (any spelling of its path)."""
         skip_tags = {"archived", "card", "carded", "session-summary", "pinned"}
-        pool = [e for e in self._read_memory()
+        everything = self._read_memory()
+        cards = [e for e in everything if "card" in (e.get("tags") or [])
+                 and e.get("status") in ("active", "conflict")]
+        if file:
+            from .filematch import same_file
+            max_clusters = 1
+        pool = [e for e in everything
                 if e.get("status") in ("active", "conflict")
                 and e.get("type") != "rule"
                 and not (skip_tags & set(e.get("tags") or []))]
@@ -1051,7 +1139,7 @@ class MemoryEngine:
             counts: Dict[str, int] = {}
             for e in pool:
                 for f in set(e.get("files") or []):
-                    if f:
+                    if f and (not file or same_file(f, file)):
                         counts[f] = counts.get(f, 0) + 1
             if not counts:
                 break
@@ -1060,9 +1148,12 @@ class MemoryEngine:
                 break
             members = [e for e in pool if surface in (e.get("files") or [])]
             members.sort(key=lambda e: e.get("timestamp") or "")
+            total = len(members)
+            members = members[-self._CLUSTER_MAX:]   # the rest makes the next card
             clusters.append({
                 "surface": surface,
-                "count": len(members),
+                "count": total,
+                "existing_cards": [c.get("id") for c in cards if surface in (c.get("files") or [])],
                 "entries": [{
                     "id": e.get("id"), "type": e.get("type"),
                     "confidence": e.get("confidence"),
@@ -1071,8 +1162,7 @@ class MemoryEngine:
                     "fix": (e.get("fix") or "")[:400],
                 } for e in members],
             })
-            gone = {e.get("id") for e in members}
-            pool = [e for e in pool if e.get("id") not in gone]
+            pool = [e for e in pool if surface not in (e.get("files") or [])]
         return clusters
 
     # ---------- automatic session digest (SessionEnd hook) ----------
@@ -1474,7 +1564,9 @@ class MemoryEngine:
         self.heal_orphaned_conflict_entries()
 
         memory = self._read_memory()
-        entries = [MemoryEntry.from_dict(e) for e in memory]
+        # Notes mirrored from Claude's own memory retell what the store knows:
+        # that is a copy, not a contradiction.
+        entries = [MemoryEntry.from_dict(e) for e in memory if NATIVE_TAG not in (e.get("tags") or [])]
         conflicts = find_all_conflicts(entries)
 
         existing = self._read_conflicts()
@@ -1600,6 +1692,8 @@ class MemoryEngine:
                     "type":           e.get("type", ""),
                     "status":         e.get("status", ""),
                     "description":    e.get("description", ""),
+                    "timestamp":      e.get("timestamp", ""),
+                    "tried":          e.get("tried") or [],
                     "decisions":      e.get("decisions", []),
                     "fix_summary":    (e.get("fix") or "")[:200],
                     "files":          entry_files,

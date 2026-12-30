@@ -355,7 +355,8 @@ class TestPromptRecall:
     def test_strong_match_and_silence(self):
         picked = select(self.ENTRIES, "fix grace notes quantize ordering", semantic=False)
         assert [e["id"] for e in picked["strong"]] == ["grace001"]   # archived one never shown
-        assert select(self.ENTRIES, "так, продовжуй", semantic=False) == {"strong": [], "related": []}
+        quiet = select(self.ENTRIES, "так, продовжуй", semantic=False)
+        assert not any(quiet.values())
         assert select(self.ENTRIES, "зроби commit і push", semantic=False)["strong"] == []
 
     def test_no_repeat_within_session_and_logging(self, tmp_path):
@@ -417,3 +418,46 @@ class TestInjectionBudget:
         shown: list = []
         _build_summary(self._many(30), [], "p", shown_ids=shown)
         assert len(shown) >= 10 and all(i.startswith("id") for i in shown)
+
+
+class TestRecallTrustTaskAndHarness:
+    ENTRIES = [
+        {"id": "trust001", "type": "bug_fix", "status": "active", "confidence": 0.6,
+         "description": "Grace notes lost after quantize in bar processing", "fix": "moved the call",
+         "functions": ["attachGraceNotes"], "files": ["ScoreNoteInserter.cpp"], "tags": [], "timestamp": _ts(3)},
+        {"id": "doubt002", "type": "note", "status": "active", "confidence": 0.1,
+         "description": "Grace notes quantize ordering guess that was rejected", "fix": "",
+         "functions": [], "files": [], "tags": [], "timestamp": _ts(1)},
+        {"id": "rule0003", "type": "rule", "status": "active", "confidence": 0.1,
+         "description": "Grace notes quantize ordering must never be changed without a test", "fix": "",
+         "functions": [], "files": [], "tags": [], "timestamp": _ts(5)},
+        {"id": "task0004", "type": "note", "status": "active", "confidence": 0.6, "task": "P0003",
+         "description": "Title placement stands lower than printed", "fix": "tried an offset",
+         "functions": [], "files": [], "tags": ["failed-attempt"], "timestamp": _ts(2)},
+    ]
+
+    def test_untrusted_entries_are_not_volunteered_but_rules_are(self):
+        picked = select(self.ENTRIES, "fix grace notes quantize ordering", semantic=False)
+        ids = [e["id"] for e in picked["strong"]]
+        assert "doubt002" not in ids
+        assert "trust001" in ids and "rule0003" in ids
+
+    def test_task_named_in_prompt_comes_first(self):
+        picked = select(self.ENTRIES, "what did we do about P0003", semantic=False)
+        assert [e["id"] for e in picked["strong"]][:1] == ["task0004"]
+        assert select(self.ENTRIES, "P0003", semantic=False)["strong"][0]["id"] == "task0004"
+        assert select(self.ENTRIES, "what did we do about P9999", semantic=False)["strong"] == []
+
+    def test_failed_attempt_is_marked(self, tmp_path):
+        st = Storage(tmp_path)
+        st.write("memory.json", self.ENTRIES)
+        text = recall_for_prompt(tmp_path, "p", "what about P0003", "s1")
+        assert "task0004" in text and "TRIED, DID NOT WORK" in text
+
+    def test_harness_messages_recall_nothing(self, tmp_path):
+        st = Storage(tmp_path)
+        st.write("memory.json", self.ENTRIES)
+        notice = "[SYSTEM NOTIFICATION - NOT USER INPUT]\nfix grace notes quantize ordering <task-notification>"
+        assert recall_for_prompt(tmp_path, "p", notice, "s2") == ""
+        assert recall_for_prompt(tmp_path, "p", "<task-notification>grace notes quantize ordering", "s2") == ""
+        assert "trust001" in recall_for_prompt(tmp_path, "p", "fix grace notes quantize ordering", "s2")

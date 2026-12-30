@@ -278,7 +278,10 @@ class MemoryHandler(BaseHTTPRequestHandler):
             self._error("unknown model or bad payload", 400)
             return
         with _EMBED_LOCK:
-            vecs = embeddings.encode_raw(model, [str(t) for t in texts[:512]])
+            vecs = embeddings.encode_real(model, [str(t) for t in texts[:512]])
+        if vecs is None:
+            self._error("the model is not available", 503)
+            return
         self._json({"vectors": [list(v) for v in vecs]})
 
     def _daemon_recall(self, body: dict):
@@ -352,6 +355,10 @@ class MemoryHandler(BaseHTTPRequestHandler):
                     self._api_conflicts(project)
                 elif path == "/api/stats":
                     self._api_stats(project)
+                elif path == "/api/usefulness":
+                    from core.usefulness import report
+                    days = max(1, min(int(self._qs1(qs, "days", "30") or 30), 365))
+                    self._json(report(_engine(project).storage, days))
                 elif path == "/api/settings":
                     self._api_get_settings(project)
                 elif path == "/api/file_summary":
@@ -827,6 +834,27 @@ _MODEL_IDLE_UNLOAD_S = 30 * 60
 _MAINTENANCE_EVERY_S = 6 * 3600
 
 
+def _project_upkeep(eng: MemoryEngine, slug: str) -> None:
+    """Keep a store in step with its project folder: which entries talk about
+    deleted code, and which of Claude Code's own notes are new or changed."""
+    from core import native_memory, verify
+    from core.gitinfo import project_path
+    root = project_path(slug)
+    if root is None:
+        return
+    try:
+        verify.run(eng.storage, slug, root)
+    except Exception:
+        pass
+    try:
+        folder = native_memory.folder_for(root)
+        if folder is not None:
+            with _EMBED_LOCK:
+                native_memory.sync(eng, folder)
+    except Exception:
+        pass
+
+
 def _start_daemon_services(port: int) -> None:
     """Background duties of the memory daemon. Every dashboard instance is
     also the daemon: it advertises itself, keeps the embedding models warm
@@ -870,6 +898,7 @@ def _start_daemon_services(port: int) -> None:
                             try:
                                 eng = MemoryEngine(d)
                                 eng.run_daily_maintenance()
+                                _project_upkeep(eng, d.name)
                                 with _EMBED_LOCK:
                                     eng.warm_embeddings()
                             except Exception:

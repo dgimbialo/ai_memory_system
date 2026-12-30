@@ -66,6 +66,11 @@ class MemoryEntry:
     task: str = ""
     # Knowledge card: ids of the entries this card consolidates.
     summarizes: List[str] = field(default_factory=list)
+    # What was tried on the way and did not work (so nobody tries it again).
+    tried: List[str] = field(default_factory=list)
+    # For a rule: "always" (every session) or "topic" (when the topic comes
+    # up); "" = derived, see core/rules.py.
+    scope: str = ""
 
     def validate(self) -> None:
         if self.type not in VALID_TYPES:
@@ -88,6 +93,8 @@ class MemoryEntry:
             raise ValueError("required_by must be a list")
         if not isinstance(self.test_ids, list):
             raise ValueError("test_ids must be a list")
+        if self.scope not in ("", "always", "topic"):
+            raise ValueError("scope must be 'always' or 'topic'")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -104,10 +111,10 @@ class MemoryEntry:
         clean.setdefault("test_ids", [])
         clean.setdefault("usage_count", 0)
         clean.setdefault("last_used", "")
-        for key in ("supersedes", "summarizes"):
+        for key in ("supersedes", "summarizes", "tried"):
             if not isinstance(clean.get(key), list):
                 clean[key] = []
-        for key in ("superseded_by", "valid_to", "branch", "commit", "task"):
+        for key in ("superseded_by", "valid_to", "branch", "commit", "task", "scope"):
             clean[key] = str(clean.get(key) or "")
         return cls(**clean)
 
