@@ -1,287 +1,151 @@
 /**
- * entries.js — Filterable, paginated entries table with detail panel.
+ * entries.js - all entries: search on the left, the full entry on the right.
  */
-import { API, State, toast, showDialog, t } from './app.js';
+import { API, State, go, toast, fail } from './app.js';
+import { t, tn } from './translations.js';
+import { $, TYPES, esc, num, pct, typeMark, typeName, statusMark, trust, isLive, isArchived, shortFile, ago, fullDate } from './common.js';
 
-const PAGE_SIZE = 50;
-let allEntries = [];
-let filtered   = [];
-let currentPage = 1;
+const PAGE = 60;
+const REJECTED = 0.25;     // the lowest reliability, see core/decay.py
+let all = [], found = [], limit = PAGE, openId = null, loadedFor = null;
 
-// ── Rendering helpers ─────────────────────────────────────────────────────────
-function typePill(type) {
-  return `<span class="pill pill-${type}">${(type || 'note').replace('_', ' ')}</span>`;
+const byId = id => all.find(e => e.id === id || e.id.startsWith(id));
+
+// ── List ─────────────────────────────────────────────────────────────────────
+function filter() {
+  const q = $('entrySearch').value.trim().toLowerCase();
+  const type = $('entryType').value, status = $('entryStatus').value, sort = $('entrySort').value;
+  const inStatus = e => !status || (status === 'live' ? isLive(e) : status === 'archived' ? isArchived(e) : e.status === status);
+  const text = e => [e.id, e.description, e.cause, e.fix, e.task, ...(e.decisions || []), ...(e.tried || []), ...(e.files || []), ...(e.tags || [])].join('\n').toLowerCase();
+  const fits = q.startsWith('#') ? e => (e.tags || []).some(x => x.toLowerCase() === q.slice(1))
+    : e => q.split(/\s+/).every(w => text(e).includes(w));
+  found = all.filter(e => (!type || e.type === type) && inStatus(e) && (!q || fits(e)));
+  if (sort === 'trust') found.sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+  if (sort === 'used') found.sort((a, b) => (b.usage_count || 0) - (a.usage_count || 0));
+  limit = PAGE;
+  $('entryClear').classList.toggle('hidden', !q && !type && status === 'live');
+  renderList();
 }
 
-function statusPill(status) {
-  return `<span class="pill pill-${status}">${status || 'active'}</span>`;
+function renderList() {
+  $('entryCount').textContent = `${num(found.length)} ${tn('n.entries', found.length)}`;
+  $('entryList').innerHTML = found.slice(0, limit).map(e => `
+    <button class="item ${e.id === openId ? 'on' : ''}" data-id="${esc(e.id)}">
+      <span class="title">${esc(e.description)}</span>
+      <span class="meta">${typeMark(e.type)}${statusMark(e)}<span class="file">${esc(shortFile(e.files?.[0]))}</span>
+        ${trust(e.confidence)}<span>${ago(e.timestamp)}</span></span>
+    </button>`).join('') + (found.length > limit ? `<button class="btn more" data-more>${t('home.all')}</button>` : '')
+    || `<div class="empty">${t('entries.none')}</div>`;
 }
 
-function confBar(conf) {
-  const pct   = Math.round((conf || 0.5) * 100);
-  const color = pct >= 80 ? '#3fb950' : pct >= 50 ? '#58a6ff' : pct >= 30 ? '#d29922' : '#f85149';
-  return `<span class="conf-bar" style="width:${pct * 0.5}px;background:${color};height:6px;"></span>${pct}%`;
+// ── One entry ────────────────────────────────────────────────────────────────
+export function entryBody(e) {
+  const field = (key, html) => (html ? `<div class="field"><span>${t(key)}</span>${html}</div>` : '');
+  const text = s => (s ? `<p>${esc(s)}</p>` : '');
+  const bullets = a => (a?.length ? `<ul>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '');
+  return field('detail.cause', text(e.cause)) + field('detail.fix', text(e.fix)) +
+    field('detail.tried', bullets(e.tried)) + field('detail.decisions', bullets(e.decisions)) +
+    field('detail.files', (e.files || []).map(f => `<button class="link" data-file="${esc(f)}"><code>${esc(f)}</code></button>`).join(''));
 }
 
-function shortFile(f) {
-  const parts = (f || '').replace(/\\/g, '/').split('/');
-  return parts.slice(-2).join('/');
+function links(key, ids) {
+  ids = [ids].flat().filter(Boolean);
+  return ids.length ? `<div class="field"><span>${t(key)}</span>${ids.map(id =>
+    `<button class="link" data-id="${esc(id)}">${esc(byId(id)?.description || id)}</button>`).join('')}</div>` : '';
 }
 
-function fmtDate(ts) {
-  if (!ts) return '—';
-  return ts.slice(0, 16).replace('T', ' ');
+function renderDetail() {
+  const box = $('entryDetail'), e = openId && byId(openId);
+  if (!e) { box.innerHTML = `<div class="empty">${t('entries.pick')}</div>`; return; }
+  const pinned = (e.tags || []).includes('pinned');
+  const code = a => (a?.length ? `<code>${a.map(esc).join(', ')}</code>` : '');
+  const plain = (key, html) => (html ? `<div class="field"><span>${t(key)}</span>${html}</div>` : '');
+  const act = (name, label, cls = '', tip = '') => `<button class="btn ${cls}" data-act="${name}" ${tip && `data-tip="${esc(tip)}"`}>${label}</button>`;
+  box.innerHTML = `
+    <div class="head">${typeMark(e.type)}${statusMark(e)}${trust(e.confidence)}
+      ${e.usage_count ? `<span>${t('detail.usedTimes', { n: e.usage_count })}</span>` : ''}</div>
+    <h3>${esc(e.description)}</h3>
+    <div class="head"><span>${fullDate(e.timestamp)}</span><code>${esc(e.id.slice(0, 8))}</code>
+      ${e.branch ? `<code>${esc(e.branch)}${e.commit ? ` @ ${esc(e.commit.slice(0, 7))}` : ''}</code>` : ''}</div>
+    ${entryBody(e)}
+    ${plain('detail.functions', code(e.functions))}
+    ${plain('detail.task', e.task ? `<p>${esc(e.task)}</p>` : '')}
+    ${plain('detail.tests', code(e.test_ids))}
+    ${links('detail.dependsOn', e.depends_on)}${links('detail.requiredBy', e.required_by)}
+    ${links('detail.supersedes', e.supersedes)}${links('detail.supersededBy', e.superseded_by)}
+    ${links('detail.summarizes', e.summarizes)}
+    <div class="field"><span>${t('detail.tags')}</span><div class="chips">
+      ${(e.tags || []).map(x => `<button class="chip" data-tag="${esc(x)}">${esc(x)}</button>`).join('')}
+      <input id="newTag" placeholder="${esc(t('detail.addTag'))}"></div></div>
+    <div class="actions">
+      ${act('pin', t(pinned ? 'detail.unpin' : 'detail.pin'), pinned ? 'on' : '', t('detail.pinTip'))}
+      ${e.type === 'rule' ? act('scope', t(e.scope === 'topic' ? 'detail.always' : 'detail.topic')) : ''}
+      ${act('correct', t('detail.correct'))}${act('wrong', t('detail.wrong'), '', t('detail.archiveTip'))}
+      ${e.status === 'active' ? act('superseded', t('detail.replaced')) : act('active', t('detail.restore'))}
+    </div>`;
+  box.scrollTop = 0;
 }
 
-// ── Build table rows ──────────────────────────────────────────────────────────
-function renderTable() {
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const page  = filtered.slice(start, start + PAGE_SIZE);
-  const tbody = document.getElementById('entriesBody');
-  if (!page.length) {
-    tbody.innerHTML = `<tr><td colspan="6"><div class="empty-state">${t('entries.noEntriesFound')}</div></td></tr>`;
-    return;
+function openEntry(id) {
+  openId = byId(id)?.id || null;
+  document.querySelectorAll('#entryList .item').forEach(el => el.classList.toggle('on', el.dataset.id === openId));
+  renderDetail();
+  document.querySelector('#entryList .item.on')?.scrollIntoView({ block: 'nearest' });
+}
+
+async function change(body) {
+  await API.patch(`entry/${openId}`, body);
+  const fresh = await API.get(`entry/${openId}`);
+  all[all.findIndex(e => e.id === openId)] = fresh;
+  found = found.map(e => (e.id === openId ? fresh : e));
+  renderList(); renderDetail();
+  toast(t('detail.saved'));
+}
+
+function act(name) {
+  const e = byId(openId);
+  const body = {
+    pin: { pinned: !(e.tags || []).includes('pinned') },
+    scope: { scope: e.scope === 'topic' ? 'always' : 'topic' },
+    correct: { confidence: Math.min(1, (e.confidence ?? 0.5) + 0.15) },
+    wrong: { confidence: REJECTED },
+    superseded: { status: 'superseded' },
+    active: { status: 'active' },
+  }[name];
+  change(body).catch(fail);
+}
+
+export async function showEntries(want) {
+  $('entryType').innerHTML = `<option value="">${t('entries.allTypes')}</option>` +
+    TYPES.map(x => `<option value="${x}">${esc(typeName(x))}</option>`).join('');
+  all = await API.get('entries');
+  if (loadedFor !== State.project || want) {
+    $('entrySearch').value = want?.q || '';
+    $('entryType').value = want?.type || '';
+    $('entryStatus').value = want?.id ? '' : 'live';
+    if (loadedFor !== State.project) openId = null;
+    loadedFor = State.project;
   }
-  tbody.innerHTML = page.map(e => `
-    <tr data-id="${e.id}" title="${(e.description || '').replace(/"/g, '&quot;')}">
-      <td>${typePill(e.type)}</td>
-      <td>${statusPill(e.status)}</td>
-      <td>${confBar(e.confidence)}</td>
-      <td class="desc-cell">${(e.description || '—').slice(0, 90)}${(e.description || '').length > 90 ? '…' : ''}</td>
-      <td>${(e.files || []).slice(0,2).map(shortFile).join('<br>')}</td>
-      <td style="white-space:nowrap">${fmtDate(e.timestamp)}</td>
-    </tr>
-  `).join('');
+  filter();
+  openEntry(want?.id || openId || found[0]?.id || '');
 
-  // Row click → detail panel
-  tbody.querySelectorAll('tr[data-id]').forEach(row => {
-    row.addEventListener('click', () => {
-      const entry = filtered.find(e => e.id === row.dataset.id);
-      if (entry) showDetail(entry);
-    });
-  });
-}
-
-// ── Pagination ────────────────────────────────────────────────────────────────
-function renderPagination() {
-  const totalPages = Math.ceil(filtered.length / PAGE_SIZE);
-  const container  = document.getElementById('entriesPagination');
-  if (totalPages <= 1) { container.innerHTML = ''; return; }
-
-  const pages = [];
-  for (let i = 1; i <= totalPages; i++) {
-    if (i === 1 || i === totalPages || Math.abs(i - currentPage) <= 2) {
-      pages.push(i);
-    } else if (pages[pages.length - 1] !== '…') {
-      pages.push('…');
-    }
-  }
-  container.innerHTML = pages.map(p =>
-    typeof p === 'number'
-      ? `<button class="page-btn ${p === currentPage ? 'active' : ''}" data-page="${p}">${p}</button>`
-      : `<span style="color:var(--muted);padding:4px">…</span>`
-  ).join('');
-
-  container.querySelectorAll('.page-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      currentPage = parseInt(btn.dataset.page, 10);
-      renderTable();
-      renderPagination();
-    });
-  });
-}
-
-// ── Detail panel ──────────────────────────────────────────────────────────────
-function showDetail(entry) {
-  const panel   = document.getElementById('entryDetail');
-  const content = document.getElementById('detailContent');
-
-  // Highlight selected row
-  document.querySelectorAll('#entriesBody tr').forEach(r => {
-    r.classList.toggle('selected', r.dataset.id === entry.id);
-  });
-
-  const tags = (entry.tags || []).map(t =>
-    `<span class="tag-chip">${t}</span>`).join(' ') || '<span style="color:var(--muted)">—</span>';
-
-  const deps = (entry.depends_on || []).map(id =>
-    `<code title="${id}">${id.slice(0, 10)}…</code>`).join(', ') || '—';
-
-  const reqBy = (entry.required_by || []).map(id =>
-    `<code title="${id}">${id.slice(0, 10)}…</code>`).join(', ') || '—';
-
-  const testIds = (entry.test_ids || []).join(', ') || '—';
-  const files = (entry.files || []).map(f => `<code>${f}</code>`).join('<br>') || '—';
-  const decisions = (entry.decisions || []).map(d => `<li>${d}</li>`).join('') || '';
-
-  content.innerHTML = `
-    <h4 style="margin-bottom:12px;word-break:break-word">${entry.description || '(no description)'}</h4>
-    <div class="detail-field">
-      <label>Type / Status</label>
-      <p>${typePill(entry.type)} ${statusPill(entry.status)}</p>
-    </div>
-    <div class="detail-field">
-      <label>Confidence</label>
-      <p>${confBar(entry.confidence)} (${entry.confidence ?? 0.5})</p>
-    </div>
-    <div class="detail-field">
-      <label>ID</label>
-      <p><code>${entry.id || '—'}</code></p>
-    </div>
-    <div class="detail-field">
-      <label>Cause</label>
-      <p>${entry.cause || '—'}</p>
-    </div>
-    <div class="detail-field">
-      <label>Fix</label>
-      <p>${entry.fix || '—'}</p>
-    </div>
-    ${decisions ? `<div class="detail-field"><label>Decisions</label><ul style="padding-left:18px;font-size:12px">${decisions}</ul></div>` : ''}
-    <div class="detail-field"><label>Files</label><div>${files}</div></div>
-    <div class="detail-field"><label>Tags</label><div>${tags}</div></div>
-    <div class="detail-field"><label>Depends on</label><p>${deps}</p></div>
-    <div class="detail-field"><label>Required by</label><p>${reqBy}</p></div>
-    <div class="detail-field"><label>Linked tests</label><p>${testIds}</p></div>
-    <div class="detail-field"><label>Date</label><p>${fmtDate(entry.timestamp)}</p></div>
-
-    <hr style="border-color:var(--border);margin:12px 0">
-
-    <!-- Inline actions -->
-    <div style="display:flex;flex-direction:column;gap:10px">
-      <div>
-        <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px">CHANGE STATUS</label>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          ${['active','resolved','superseded'].map(s =>
-            `<button class="btn btn-ghost btn-sm" data-action="status" data-value="${s}"
-              style="font-size:11px;padding:3px 8px">${s}</button>`
-          ).join('')}
-        </div>
-      </div>
-      <div>
-        <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px">CONFIDENCE</label>
-        <div style="display:flex;gap:6px;align-items:center">
-          <input type="range" id="confSlider" min="0" max="1" step="0.05"
-            value="${entry.confidence ?? 0.5}" style="flex:1;accent-color:var(--accent)">
-          <span id="confSliderVal" style="font-size:12px;width:36px">${Math.round((entry.confidence??0.5)*100)}%</span>
-          <button class="btn btn-ghost" data-action="confidence" style="font-size:11px;padding:3px 8px">Apply</button>
-        </div>
-      </div>
-      <div>
-        <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px">ADD TAG</label>
-        <div style="display:flex;gap:6px">
-          <input type="text" id="newTagInput" class="search-box" placeholder="tag name"
-            style="flex:1;font-size:12px">
-          <button class="btn btn-ghost" data-action="addtag" style="font-size:11px;padding:3px 8px">+ Add</button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  panel.classList.remove('hidden');
-
-  // Confidence slider live update
-  const slider  = content.querySelector('#confSlider');
-  const sliderLbl = content.querySelector('#confSliderVal');
-  slider.addEventListener('input', () => {
-    sliderLbl.textContent = `${Math.round(slider.value * 100)}%`;
-  });
-
-  // Action buttons
-  content.querySelectorAll('[data-action]').forEach(btn => {
-    btn.addEventListener('click', () => handleDetailAction(btn, entry));
-  });
-}
-
-async function handleDetailAction(btn, entry) {
-  const action = btn.dataset.action;
-  if (action === 'status') {
-    const newStatus = btn.dataset.value;
-    try {
-      await API.patch(`entry/${entry.id}`, API.withProject({ status: newStatus }));
-      entry.status = newStatus;
-      toast(`Status → ${newStatus}`, 'success');
-      renderTable();
-      showDetail(entry);
-    } catch (e) { toast(e.message, 'error'); }
-  } else if (action === 'confidence') {
-    const newConf = parseFloat(document.getElementById('confSlider').value);
-    try {
-      await API.patch(`entry/${entry.id}`, API.withProject({ confidence: newConf }));
-      entry.confidence = newConf;
-      toast(`Confidence → ${Math.round(newConf*100)}%`, 'success');
-      renderTable();
-      showDetail(entry);
-    } catch (e) { toast(e.message, 'error'); }
-  } else if (action === 'addtag') {
-    const newTag = document.getElementById('newTagInput').value.trim();
-    if (!newTag) return;
-    const tags = [...new Set([...(entry.tags || []), newTag])];
-    try {
-      await API.patch(`entry/${entry.id}`, API.withProject({ tags }));
-      entry.tags = tags;
-      toast(`Tag "${newTag}" added`, 'success');
-      showDetail(entry);
-    } catch (e) { toast(e.message, 'error'); }
-  }
-}
-
-// ── Filters ───────────────────────────────────────────────────────────────────
-function applyFilters() {
-  const q      = document.getElementById('entrySearch').value.trim().toLowerCase();
-  const type   = document.getElementById('filterType').value;
-  const status = document.getElementById('filterStatus').value;
-  const file   = document.getElementById('filterFile').value.trim().toLowerCase();
-  const tag    = document.getElementById('filterTag').value.trim().toLowerCase();
-
-  filtered = allEntries.filter(e => {
-    if (type   && e.type   !== type)   return false;
-    if (status && e.status !== status) return false;
-    if (file   && !(e.files || []).some(f => f.toLowerCase().includes(file))) return false;
-    if (tag    && !(e.tags  || []).some(t => t.toLowerCase().includes(tag)))  return false;
-    if (q) {
-      const text = [e.description, e.cause, e.fix, ...(e.decisions||[])].join(' ').toLowerCase();
-      if (!text.includes(q)) return false;
-    }
-    return true;
-  });
-  currentPage = 1;
-  renderTable();
-  renderPagination();
-}
-
-function clearFilters() {
-  document.getElementById('entrySearch').value  = '';
-  document.getElementById('filterType').value   = '';
-  document.getElementById('filterStatus').value = '';
-  document.getElementById('filterFile').value   = '';
-  document.getElementById('filterTag').value    = '';
-  filtered = [...allEntries];
-  currentPage = 1;
-  renderTable();
-  renderPagination();
-}
-
-// ── Init ──────────────────────────────────────────────────────────────────────
-export async function initEntries() {
-  try {
-    allEntries = await API.get('entries', API.withProject());
-    filtered   = [...allEntries];
-    currentPage = 1;
-    renderTable();
-    renderPagination();
-  } catch (err) {
-    toast(`Entries error: ${err.message}`, 'error');
-  }
-
-  document.getElementById('applyFilters').onclick  = applyFilters;
-  document.getElementById('clearFilters').onclick  = clearFilters;
-  document.getElementById('detailClose').onclick   = () => {
-    document.getElementById('entryDetail').classList.add('hidden');
-    document.querySelectorAll('#entriesBody tr').forEach(r => r.classList.remove('selected'));
+  $('entrySearch').oninput = filter;
+  $('entryType').onchange = $('entryStatus').onchange = $('entrySort').onchange = filter;
+  $('entryClear').onclick = () => { $('entrySearch').value = $('entryType').value = ''; $('entryStatus').value = 'live'; filter(); };
+  $('entryList').onclick = e => {
+    if (e.target.closest('[data-more]')) { limit += 200; renderList(); return; }
+    const item = e.target.closest('[data-id]');
+    if (item) openEntry(item.dataset.id);
   };
-
-  // Trigger on Enter in search box
-  document.getElementById('entrySearch').addEventListener('keydown', e => {
-    if (e.key === 'Enter') applyFilters();
-  });
+  $('entryDetail').onclick = e => {
+    const d = e.target.closest('button')?.dataset || {};
+    if (d.id) openEntry(d.id);
+    else if (d.file) go('files', { file: d.file });
+    else if (d.tag) { $('entrySearch').value = `#${d.tag}`; filter(); }
+    else if (d.act) act(d.act);
+  };
+  $('entryDetail').onkeydown = e => {
+    const tag = e.target.id === 'newTag' && e.key === 'Enter' && e.target.value.trim();
+    if (tag) change({ tags: [...new Set([...(byId(openId).tags || []), tag])] }).catch(fail);
+  };
 }

@@ -260,7 +260,7 @@ class TestTasks:
 
 
 class TestCardsAndDigest:
-    def _seed(self, eng, n, file="Source/SMusicWindow.cpp"):
+    def _seed(self, eng, n, file="Source/MainWindow.cpp"):
         topics = ["dock dragging", "header bar buttons", "splitter persistence", "theme reload",
                   "status bar text", "menu shortcuts", "zoom slider", "recent files list",
                   "window geometry restore", "toolbar overflow"]
@@ -273,16 +273,16 @@ class TestCardsAndDigest:
         ids = self._seed(eng, 9)
         clusters = eng.consolidation_candidates(min_entries=8)
         assert len(clusters) == 1 and clusters[0]["count"] == 9
-        card = eng.add_memory({"type": "note", "description": "CARD SMusicWindow.cpp: current main window design",
+        card = eng.add_memory({"type": "note", "description": "CARD MainWindow.cpp: current main window design",
                                "fix": "dock is fixed; header owns buttons; geometry restored on start",
-                               "files": ["Source/SMusicWindow.cpp"], "summarizes": [i[:8] for i in ids]})
+                               "files": ["Source/MainWindow.cpp"], "summarizes": [i[:8] for i in ids]})
         assert {"card", "durable"} <= set(card["entry"]["tags"])
         assert card["conflicts"] == []
         mem = {e["id"]: e for e in eng._read_memory()}
         assert all("carded" in mem[i]["tags"] and mem[i]["status"] == "active" for i in ids)
         assert eng.consolidation_candidates(min_entries=8) == []   # not offered twice
         summary = _build_summary(eng._read_memory(), [], "p")
-        assert "CARD SMusicWindow.cpp" in summary
+        assert "CARD MainWindow.cpp" in summary
         assert "dock dragging reworked" not in summary             # covered by the card
 
     def test_auto_session_summary(self, tmp_path):

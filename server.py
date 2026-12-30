@@ -2,7 +2,7 @@
 """AI Memory System — local HTML dashboard server.
 
 Usage:
-    python server.py --project piobmasterpro [--port 5001] [--no-browser]
+    python server.py --project my_app [--port 5001] [--no-browser]
 
 Serves the single-page UI from ui/ and exposes a JSON REST API at /api/*.
 Pure Python stdlib — no external dependencies.
@@ -13,12 +13,10 @@ REST API:
     GET    /api/entries?project=X&type=&status=&q=&file=&tag=
     GET    /api/entry/<id>?project=X
     POST   /api/entry                        body: add_memory payload
-    PATCH  /api/entry/<id>                   body: {status?, confidence?, tags?, reason?}
+    PATCH  /api/entry/<id>                   body: {status?, confidence?, tags?, pinned?, scope?, reason?}
     GET    /api/conflicts?project=X
     POST   /api/conflicts/<id>/resolve       body: {action, reason}
     GET    /api/stats?project=X
-    GET    /api/settings?project=X
-    POST   /api/settings                     body: settings dict
     GET    /api/file_summary?project=X&file=F
     GET    /api/graph?project=X
     GET    /api/suggest_links/<id>?project=X
@@ -55,40 +53,10 @@ for _s in (sys.stdout, sys.stderr):
 
 UI_DIR = ROOT / "ui"
 DATA_DIR = ROOT / "data"
-SETTINGS_FILE = "settings.json"
 
+from core.decay import MIN_CONFIDENCE  # noqa: E402
 from core.engine import MemoryEngine  # noqa: E402
-from core.storage import store_entry_count  # noqa: E402
-
-# ---------------------------------------------------------------------------
-# Default settings model
-# ---------------------------------------------------------------------------
-DEFAULT_SETTINGS: dict = {
-    "decay": {
-        "enabled": True,
-        "half_life_days": 60,
-        "min_confidence": 0.40,
-    },
-    "deduplication": {
-        "enabled": True,
-        "threshold": 0.88,
-    },
-    "revert_detection": {
-        "enabled": True,
-        "threshold": 2,
-    },
-    "stale_check": {
-        "min_age_days": 7,
-    },
-    "wiki": {
-        "auto_render": True,
-    },
-    "query": {
-        "top_k": 10,
-        "decay_blend": 0.10,
-    },
-    "default_tags": ["agent", "auto"],
-}
+from core.storage import has_store, store_entry_count, tail_events  # noqa: E402
 
 CONTENT_TYPES: dict = {
     ".html": "text/html; charset=utf-8",
@@ -115,15 +83,19 @@ _sse_max_clients = 20        # max concurrent SSE connections to prevent resourc
 _sse_client_counter = 0
 _sse_client_lock = threading.Lock()
 
+import itertools             # noqa: E402
 import queue as _queue       # noqa: E402
+
+_audit_seq = itertools.count(1)
 
 
 def _audit(source: str, method: str, path: str, body: dict,
            status: int, duration_ms: float, project: str | None = None) -> None:
     """Append one event to the ring buffer and fan-out to SSE subscribers."""
     event = {
+        "id":          f"http:{next(_audit_seq)}",
         "ts":          datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-        "source":      source,         # "http" | "mcp" | "cli"
+        "source":      source,
         "method":      method,
         "path":        path,
         "project":     project or "",
@@ -131,10 +103,14 @@ def _audit(source: str, method: str, path: str, body: dict,
         "status":      status,
         "duration_ms": round(duration_ms, 1),
     }
-    data = json.dumps(event, ensure_ascii=False, default=str)
     with _log_lock:
         _log_ring.append(event)
+    _fan_out(event)
 
+
+def _fan_out(event: dict) -> None:
+    """Send one event to every open Live Log."""
+    data = json.dumps(event, ensure_ascii=False, default=str)
     # Fan-out to SSE clients with proper locking
     with _sse_client_lock:
         dead_ids = []
@@ -149,6 +125,55 @@ def _audit(source: str, method: str, path: str, body: dict,
         # Clean up dead clients
         if dead_ids:
             _sse_clients[:] = [(q, cid) for q, cid in _sse_clients if cid not in dead_ids]
+
+
+def _memory_event(project: str, seq: int, data: dict) -> dict:
+    """One record of a project's activity log in the shape of the Live Log.
+
+    MCP tools, hooks and CLI commands run in their own processes, so they never
+    pass through this server: the activity log is where they all meet.
+    """
+    action = str(data.get("action") or "")
+    source = "mcp" if action.startswith("mcp:") else "hook" if action.startswith("inject_") else "memory"
+    return {
+        "id":      f"{project}:{seq}",
+        "ts":      data.get("timestamp") or "",
+        "source":  source,
+        "action":  action,
+        "project": project,
+        "body":    {k: v for k, v in data.items() if k not in ("timestamp", "action")},
+    }
+
+
+def _store_dirs() -> list:
+    """(project, folder) of every store."""
+    root = DATA_DIR / "projects"
+    dirs = [(d.name, d) for d in sorted(root.iterdir()) if d.is_dir()] if root.exists() else []
+    return [(n, d) for n, d in [("default", DATA_DIR)] + dirs if has_store(d)]
+
+
+def _follow_memory_events(poll_s: float = 2.0) -> None:
+    """While a Live Log is open, pass on what other processes write to the stores."""
+    seen: dict = {}
+    while True:
+        _time.sleep(poll_s)
+        with _sse_client_lock:
+            watched = bool(_sse_clients)
+        if not watched:
+            seen.clear()
+            continue
+        try:
+            for name, folder in _store_dirs():
+                rows = tail_events(folder, seen.get(name), 200 if name in seen else 1)
+                if name not in seen:        # first look: only remember the position
+                    seen[name] = rows[-1][0] if rows else 0
+                    continue
+                for seq, data in rows:
+                    seen[name] = seq
+                    _fan_out(_memory_event(name, seq, data))
+        except Exception:
+            pass    # a busy store is read again on the next round
+
 
 # ---------------------------------------------------------------------------
 # Project helpers (mirror logic from run.py)
@@ -190,16 +215,6 @@ def _list_projects() -> list:
     if count > 0:
         projects.insert(0, {"name": "default", "entry_count": count})
     return projects
-
-
-def _deep_merge(base: dict, override: dict) -> dict:
-    result = dict(base)
-    for k, v in override.items():
-        if k in result and isinstance(result[k], dict) and isinstance(v, dict):
-            result[k] = _deep_merge(result[k], v)
-        else:
-            result[k] = v
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +316,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
         except Exception:
             text = ""
         self._json({"text": text})
-        _audit("hook", "POST", "/api/recall",
+        _audit("http", "POST", "/api/recall",
                {"prompt": str(body.get("prompt") or "")[:160], "returned_chars": len(text)},
                200, (_time.perf_counter() - t0) * 1000, project)
 
@@ -339,7 +354,10 @@ class MemoryHandler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/log/entries":
                 with _log_lock:
                     snapshot = list(_log_ring)
-                self._json(snapshot[-int(self._qs1(qs, "limit", "200")):])
+                limit = max(1, min(int(self._qs1(qs, "limit", "200") or 200), 1000))
+                name = _project_slug(project) if project else "default"
+                past = [_memory_event(name, n, d) for n, d in tail_events(_data_dir(project), None, limit)]
+                self._json(sorted(past + snapshot[-limit:], key=lambda e: e["ts"]))
                 _audit("http", method, path, {}, _status_holder[0],
                        (_time.perf_counter() - _t0) * 1000, project)
                 return
@@ -359,8 +377,6 @@ class MemoryHandler(BaseHTTPRequestHandler):
                     from core.usefulness import report
                     days = max(1, min(int(self._qs1(qs, "days", "30") or 30), 365))
                     self._json(report(_engine(project).storage, days))
-                elif path == "/api/settings":
-                    self._api_get_settings(project)
                 elif path == "/api/file_summary":
                     self._api_file_summary(project, self._qs1(qs, "file", ""))
                 elif path == "/api/graph":
@@ -373,8 +389,6 @@ class MemoryHandler(BaseHTTPRequestHandler):
             elif method == "POST":
                 if path == "/api/entry":
                     self._api_add_entry(project, body)
-                elif path == "/api/settings":
-                    self._api_post_settings(project, body)
                 elif len(seg) == 4 and seg[1] == "conflicts" and seg[3] == "resolve":
                     self._api_resolve_conflict(seg[2], project, body)
                 elif path == "/api/ops/decay":
@@ -463,6 +477,10 @@ class MemoryHandler(BaseHTTPRequestHandler):
             if "confidence" in body:
                 result["confidence_result"] = eng.update_confidence(
                     entry_id, float(body["confidence"]), body.get("reason", ""))
+            if "pinned" in body:
+                result["pinned_result"] = eng.set_pinned(entry_id, bool(body["pinned"]))
+            if "scope" in body:
+                result["scope_result"] = eng.set_scope(entry_id, str(body["scope"]))
             if "tags" in body:
                 memory = eng._read_memory()
                 for e in memory:
@@ -485,6 +503,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
         eng = _engine(project)
         with self._lock:
             result = eng.resolve_conflict(conflict_id, action, body.get("reason", ""))
+            eng.heal_orphaned_conflict_entries()   # the entry that stays becomes active again
         self._json(result)
 
     def _api_stats(self, project):
@@ -576,25 +595,6 @@ class MemoryHandler(BaseHTTPRequestHandler):
             "archived":              archived_count,
         })
 
-    def _api_get_settings(self, project):
-        path = _data_dir(project) / SETTINGS_FILE
-        if path.exists():
-            try:
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                self._json(_deep_merge(DEFAULT_SETTINGS, saved))
-                return
-            except Exception:
-                pass
-        self._json(dict(DEFAULT_SETTINGS))
-
-    def _api_post_settings(self, project, body: dict):
-        data_dir = _data_dir(project)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        merged = _deep_merge(DEFAULT_SETTINGS, body)
-        path = data_dir / SETTINGS_FILE
-        path.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
-        self._json({"saved": True, "settings": merged})
-
     def _api_file_summary(self, project, file_path: str):
         if not file_path:
             self._error("file parameter required", 400)
@@ -630,6 +630,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
                 nodes.append({
                     "id":         eid,
                     "label":      (e.get("description") or "")[:55],
+                    "description": e.get("description") or "",
                     "type":       e.get("type", "note"),
                     "status":     e.get("status", "active"),
                     "confidence": float(e.get("confidence") or 0.5),
@@ -658,7 +659,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
             result = eng.decay(
                 dry_run=bool(body.get("dry_run", True)),
                 half_life_days=float(body.get("half_life_days", 60)),
-                min_confidence=float(body.get("min_confidence", 0.40)),
+                min_confidence=float(body.get("min_confidence", MIN_CONFIDENCE)),
             )
         self._json(result)
 
@@ -687,8 +688,8 @@ class MemoryHandler(BaseHTTPRequestHandler):
     def _sse_log_stream(self) -> None:
         """Server-Sent Events stream for the real-time log tab.
 
-        Sends the current ring-buffer snapshot on connect, then fans out every
-        new event. Stays open until the client disconnects (broken pipe).
+        Sends every new event; the past ones come from /api/log/entries.
+        Stays open until the client disconnects (broken pipe).
         Each event is: ``data: <json>\\n\\n``.
 
         Multiple concurrent clients are supported with a max limit to prevent
@@ -712,10 +713,6 @@ class MemoryHandler(BaseHTTPRequestHandler):
             q: _queue.Queue = _queue.Queue(maxsize=200)
             _sse_clients.append((q, client_id))
 
-        # Get current snapshot (doesn't need client lock)
-        with _log_lock:
-            snapshot = list(_log_ring)
-
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -724,11 +721,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         try:
-            # Replay history to the new subscriber
-            for event in snapshot:
-                payload = ("data: " + json.dumps(event, ensure_ascii=False,
-                                                   default=str) + "\n\n").encode("utf-8")
-                self.wfile.write(payload)
+            self.wfile.write(b": connected\n\n")
             self.wfile.flush()
 
             # Stream live events
@@ -826,6 +819,9 @@ class DashboardServer(ThreadingHTTPServer):
     # nondeterministically between processes — the classic "unstable server").
     allow_reuse_address = False
     daemon_threads = True
+    # The default queue of 5 refuses connections when a few tabs load at once:
+    # each one asks for a dozen files, and a missing script leaves a dead page.
+    request_queue_size = 128
 
 
 _EMBED_LOCK = threading.Lock()
@@ -915,7 +911,7 @@ def main():
         description="AI Memory System — local HTML dashboard server",
     )
     parser.add_argument("--project", "-p", default=None, metavar="NAME",
-                        help="Default project (e.g. piobmasterpro)")
+                        help="Default project (e.g. my_app)")
     parser.add_argument("--port", type=int, default=5001,
                         help="Listen port (default: 5001)")
     parser.add_argument("--no-browser", action="store_true",
@@ -947,6 +943,7 @@ def main():
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     _start_daemon_services(args.port)
+    threading.Thread(target=_follow_memory_events, daemon=True).start()
 
     try:
         server.serve_forever()

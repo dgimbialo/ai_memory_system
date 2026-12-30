@@ -432,6 +432,29 @@ def read_store(data_dir: str | os.PathLike, name: str, default: Any) -> Any:
     return Storage(data_dir).read(name, default)
 
 
+def tail_events(data_dir: str | os.PathLike, after: Optional[int] = None,
+                limit: int = 200) -> List[tuple]:
+    """(seq, record) of the activity log, oldest first: everything newer than
+    ``after``, or the last ``limit`` records when ``after`` is None.
+    Read-only: never creates or migrates a store."""
+    db = Path(data_dir) / DB_NAME
+    if not db.exists():
+        return []
+    con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    try:
+        if after is None:
+            rows = con.execute("SELECT seq, data FROM events ORDER BY seq DESC LIMIT ?",
+                               (limit,)).fetchall()[::-1]
+        else:
+            rows = con.execute("SELECT seq, data FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+                               (after, limit)).fetchall()
+        return [(seq, json.loads(data)) for seq, data in rows]
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
 def store_entry_count(data_dir: str | os.PathLike) -> int:
     if not has_store(data_dir):
         return 0

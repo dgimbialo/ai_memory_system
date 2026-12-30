@@ -1,286 +1,99 @@
 /**
- * app.js — AI Memory System dashboard entry point.
- * Manages: global state, API wrapper, tab routing, project selector, toasts.
+ * app.js - entry point: state, server calls, page switching, project and language.
  */
-
-import { initDashboard, refreshDashboard } from './dashboard.js';
-import { initEntries }    from './entries.js';
-import { initConflicts }  from './conflicts.js';
-import { initSettings }   from './settings.js';
-import { initFileBrowser }from './filebrowser.js';
-import { initGraph }      from './graph.js';
 import { t, setLanguage, getLanguage } from './translations.js';
+import { $, initTooltip } from './common.js';
+import { showDashboard }   from './dashboard.js';
+import { showEntries }     from './entries.js';
+import { showFiles }       from './filebrowser.js';
+import { showGraph }       from './graph.js';
+import { showConflicts }   from './conflicts.js';
+import { showLog }         from './log.js';
+import { showMaintenance } from './maintenance.js';
 
-// ── Global state ──────────────────────────────────────────────────────────────
-export const State = {
-  project:    null,   // currently selected project name
-  projects:   [],     // [{name, entry_count}]
-  activeTab:  'dashboard',
+const PAGES = {
+  dashboard: showDashboard, entries: showEntries, files: showFiles, graph: showGraph,
+  conflicts: showConflicts, log: showLog, maintenance: showMaintenance,
 };
 
-export { t };
+export const State = { project: null, tab: 'dashboard' };
 
-// ── API helper ────────────────────────────────────────────────────────────────
+// ── Server ───────────────────────────────────────────────────────────────────
+async function call(method, endpoint, params = {}, body) {
+  const url = new URL(`/api/${endpoint}`, location.origin);
+  if (State.project) url.searchParams.set('project', State.project);
+  for (const [k, v] of Object.entries(params)) if (v != null && v !== '') url.searchParams.set(k, v);
+  const res = await fetch(url, method === 'GET' ? {} : {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || res.statusText);
+  return data;
+}
 export const API = {
-  _base: '/api',
-
-  async get(endpoint, params = {}) {
-    const url = new URL(`${this._base}/${endpoint}`, location.origin);
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== null && v !== undefined && v !== '') {
-        url.searchParams.set(k, String(v));
-      }
-    }
-    const res = await fetch(url.toString());
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(err.error || res.statusText);
-    }
-    return res.json();
-  },
-
-  async post(endpoint, body = {}) {
-    // Extract project from body to send as query param (server reads project from qs)
-    const { project, ...restBody } = body;
-    let url = `${this._base}/${endpoint}`;
-    if (project) url += `?project=${encodeURIComponent(project)}`;
-    const res = await fetch(url, {
-      method:  'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify(restBody),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(err.error || res.statusText);
-    }
-    return res.json();
-  },
-
-  async patch(endpoint, body = {}) {
-    // Extract project from body to send as query param (server reads project from qs)
-    const { project, ...restBody } = body;
-    let url = `${this._base}/${endpoint}`;
-    if (project) url += `?project=${encodeURIComponent(project)}`;
-    const res = await fetch(url, {
-      method:  'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify(restBody),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: res.statusText }));
-      throw new Error(err.error || res.statusText);
-    }
-    return res.json();
-  },
-
-  withProject(params = {}) {
-    if (State.project) params.project = State.project;
-    return params;
-  },
+  get:   (endpoint, params) => call('GET', endpoint, params),
+  post:  (endpoint, body)   => call('POST', endpoint, {}, body),
+  patch: (endpoint, body)   => call('PATCH', endpoint, {}, body),
 };
 
-// ── Toast notifications ───────────────────────────────────────────────────────
-export function toast(message, type = 'info', duration = 3500) {
-  const container = document.getElementById('toastContainer');
+export function toast(message, isError = false) {
   const el = document.createElement('div');
-  el.className = `toast toast-${type}`;
+  el.className = `toast${isError ? ' error' : ''}`;
   el.textContent = message;
-  container.appendChild(el);
-  setTimeout(() => {
-    el.style.opacity = '0';
-    el.style.transition = 'opacity 0.3s';
-    setTimeout(() => el.remove(), 350);
-  }, duration);
+  $('toasts').append(el);
+  setTimeout(() => el.remove(), isError ? 6000 : 2500);
+}
+export const fail = err => toast(`${t('common.error')}: ${err.message}`, true);
+
+// ── Pages ────────────────────────────────────────────────────────────────────
+/** Open a page; `want` tells it what to show, e.g. {id}, {type}, {q}, {file}. */
+export function go(tab, want) {
+  if (!PAGES[tab]) tab = 'dashboard';
+  State.tab = tab;
+  document.querySelectorAll('#tabNav button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('hidden', p.id !== `tab-${tab}`));
+  history.replaceState(null, '', `#${encodeURIComponent(State.project || '')}/${tab}`);
+  Promise.resolve(PAGES[tab](want)).catch(fail);
 }
 
-// ── Confirm dialog ────────────────────────────────────────────────────────────
-export function showDialog(title, message, onConfirm, showReason = false) {
-  const overlay  = document.getElementById('dialogOverlay');
-  const titleEl  = document.getElementById('dialogTitle');
-  const msgEl    = document.getElementById('dialogMessage');
-  const reasonEl = document.getElementById('dialogReason');
-  const confirmBtn = document.getElementById('dialogConfirm');
-  const cancelBtn  = document.getElementById('dialogCancel');
+export async function refreshBadge() {
+  const n = (await API.get('stats').catch(() => ({}))).open_conflicts || 0;
+  $('conflictBadge').textContent = n;
+  $('conflictBadge').classList.toggle('hidden', !n);
+}
 
-  titleEl.textContent  = title;
-  msgEl.textContent    = message;
-  reasonEl.style.display = showReason ? 'block' : 'none';
-  reasonEl.value       = '';
-  overlay.classList.remove('hidden');
+function translatePage() {
+  document.documentElement.lang = getLanguage();
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
+  document.querySelectorAll('[data-i18n-tip]').forEach(el => { el.dataset.tip = t(el.dataset.i18nTip); });
+  document.querySelectorAll('#langSwitch button').forEach(b => b.classList.toggle('on', b.dataset.lang === getLanguage()));
+}
 
-  const cleanup = () => {
-    overlay.classList.add('hidden');
-    confirmBtn.replaceWith(confirmBtn.cloneNode(true));
-    cancelBtn.replaceWith(cancelBtn.cloneNode(true));
+async function loadProjects(wanted) {
+  const projects = await API.get('projects');
+  const sel = $('projectSelect');
+  sel.replaceChildren(...projects.map(p => new Option(`${p.name} (${p.entry_count})`, p.name)));
+  if (!projects.length) sel.append(new Option(t('header.noProjects'), ''));
+  State.project = (projects.find(p => p.name === wanted) || projects[0])?.name || null;
+  sel.value = State.project || '';
+}
+
+async function start() {
+  const [project, tab] = location.hash.slice(1).split('?')[0].split('/').map(decodeURIComponent);
+  translatePage();
+  initTooltip();
+  await loadProjects(project).catch(fail);
+
+  $('tabNav').onclick = e => { const b = e.target.closest('button'); if (b) go(b.dataset.tab); };
+  $('projectSelect').onchange = e => { State.project = e.target.value; go(State.tab); refreshBadge(); };
+  $('refreshBtn').onclick = () => { go(State.tab); refreshBadge(); };
+  $('langSwitch').onclick = e => {
+    const b = e.target.closest('button');
+    if (b) { setLanguage(b.dataset.lang); translatePage(); go(State.tab); }
   };
-
-  document.getElementById('dialogConfirm').addEventListener('click', () => {
-    cleanup();
-    onConfirm(reasonEl.value.trim());
-  }, { once: true });
-
-  document.getElementById('dialogCancel').addEventListener('click', () => {
-    cleanup();
-  }, { once: true });
+  go(tab || 'dashboard');
+  refreshBadge();
+  setInterval(refreshBadge, 60_000);
 }
-
-// ── Tab switching ─────────────────────────────────────────────────────────────
-const tabInitialised = new Set();
-
-function activateTab(name) {
-  document.querySelectorAll('.tab-btn').forEach(b => {
-    b.classList.toggle('active', b.dataset.tab === name);
-  });
-  document.querySelectorAll('.tab-pane').forEach(p => {
-    p.classList.toggle('hidden', p.id !== `tab-${name}`);
-    p.classList.toggle('active', p.id === `tab-${name}`);
-  });
-
-  State.activeTab = name;
-
-  if (!tabInitialised.has(name)) {
-    tabInitialised.add(name);
-    if (name === 'dashboard')  initDashboard();
-    if (name === 'entries')    initEntries();
-    if (name === 'conflicts')  initConflicts();
-    if (name === 'settings')   initSettings();
-    if (name === 'files')      initFileBrowser();
-    if (name === 'graph')      initGraph();
-    if (name === 'log' && window.LogTab) window.LogTab.init(State.project);
-  } else {
-    // Refresh on revisit
-    if (name === 'dashboard')  refreshDashboard();
-    if (name === 'conflicts')  initConflicts();
-    if (name === 'graph')      { /* graph refreshes on user demand */ }
-    if (name === 'log' && window.LogTab) window.LogTab.init(State.project);
-  }
-}
-
-// ── Project selector ──────────────────────────────────────────────────────────
-async function loadProjects() {
-  try {
-    State.projects = await API.get('projects');
-    const sel = document.getElementById('projectSelect');
-    sel.innerHTML = '';
-    if (State.projects.length === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = '(no projects)';
-      sel.appendChild(opt);
-    } else {
-      State.projects.forEach(p => {
-        const opt = document.createElement('option');
-        opt.value       = p.name;
-        opt.textContent = `${p.name} (${p.entry_count})`;
-        sel.appendChild(opt);
-      });
-      // Pre-select: prefer project from URL hash, else first
-      const hash = (location.hash || '').replace('#', '').split('?')[0];
-      const initial = State.projects.find(p => p.name === hash) || State.projects[0];
-      sel.value    = initial.name;
-      State.project = initial.name;
-    }
-  } catch (err) {
-    toast(`Failed to load projects: ${err.message}`, 'error');
-  }
-}
-
-async function updateConflictBadge() {
-  try {
-    const data = await API.get('stats', API.withProject());
-    const n = data.open_conflicts || 0;
-    const badge = document.getElementById('conflictBadge');
-    badge.textContent = n;
-    badge.style.display = n > 0 ? 'inline' : 'none';
-  } catch (_) { /* silent */ }
-}
-
-// ── Wiring ────────────────────────────────────────────────────────────────────
-document.addEventListener('DOMContentLoaded', async () => {
-  await loadProjects();
-
-  // Tab buttons
-  document.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => activateTab(btn.dataset.tab));
-  });
-
-  // Dashboard "conflict banner" links
-  document.addEventListener('click', e => {
-    const el = e.target.closest('[data-goto]');
-    if (el) {
-      e.preventDefault();
-      activateTab(el.dataset.goto);
-    }
-  });
-
-  // Project selector change
-  document.getElementById('projectSelect').addEventListener('change', e => {
-    State.project = e.target.value;
-    tabInitialised.clear();
-    activateTab(State.activeTab);
-    updateConflictBadge();
-  });
-
-  // Refresh button
-  document.getElementById('refreshBtn').addEventListener('click', () => {
-    tabInitialised.delete(State.activeTab);
-    activateTab(State.activeTab);
-    updateConflictBadge();
-  });
-
-  // Initial tab
-  activateTab('dashboard');
-  updateConflictBadge();
-  // Refresh badge every 60 s
-  setInterval(updateConflictBadge, 60_000);
-
-  // Language selector
-  document.getElementById('langSelect').value = getLanguage();
-  document.getElementById('langSelect').addEventListener('change', e => {
-    setLanguage(e.target.value);
-    updateTranslations();
-    // Reinitialize all tabs to apply new language
-    tabInitialised.clear();
-    activateTab(State.activeTab);
-  });
-
-  // Apply initial translations
-  updateTranslations();
-});
-
-// ── Internationalization ──────────────────────────────────────────────────────
-export function updateTranslations() {
-  // Update elements with data-i18n attribute
-  document.querySelectorAll('[data-i18n]').forEach(el => {
-    const key = el.dataset.i18n;
-    const text = t(key);
-    // Preserve nested elements if any
-    const hasNested = el.children.length > 0;
-    if (hasNested) {
-      el.textContent = text + ' ';
-      // Re-append children if they were removed
-      const nested = el.querySelectorAll('[class*="badge"]');
-      if (nested.length === 0 && el.dataset.tab === 'conflicts') {
-        const badge = document.createElement('span');
-        badge.className = 'badge';
-        badge.id = 'conflictBadge';
-        badge.style.display = 'none';
-        el.appendChild(badge);
-      }
-    } else {
-      el.textContent = text;
-    }
-  });
-
-  // Update elements with data-i18n-title attribute
-  document.querySelectorAll('[data-i18n-title]').forEach(el => {
-    const key = el.dataset.i18nTitle;
-    el.title = t(key);
-  });
-
-  // Update placeholders
-  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
-    const key = el.dataset.i18nPlaceholder;
-    el.placeholder = t(key);
-  });
-}
+start();

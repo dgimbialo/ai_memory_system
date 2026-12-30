@@ -1932,7 +1932,7 @@ class MemoryEngine:
         self,
         dry_run: bool = False,
         half_life_days: float = 60.0,
-        min_confidence: float = 0.40,
+        min_confidence: float = 0.25,
     ) -> Dict[str, Any]:
         """Apply time-based confidence decay to all active entries.
 
@@ -1940,7 +1940,7 @@ class MemoryEngine:
         ----------
         dry_run        : if True, compute changes but do NOT write to disk.
         half_life_days : days until confidence halves (default 60).
-        min_confidence : absolute floor, never goes below this (default 0.40).
+        min_confidence : absolute floor, never goes below this (default 0.25).
 
         Returns a dict describing what changed (or would change).
         """

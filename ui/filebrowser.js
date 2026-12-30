@@ -1,125 +1,44 @@
 /**
- * filebrowser.js — File list with entry-count badges and per-file detail panel.
+ * filebrowser.js - files on the left, what is known about one of them on the right.
  */
-import { API, State, toast } from './app.js';
+import { API, go } from './app.js';
+import { t, tn } from './translations.js';
+import { $, esc, num, typeMark, statusMark, trust, isLive, ago } from './common.js';
 
-let allFiles = [];  // [{file, count, entries}]
+let files = [], open = null;
 
-// ── Build file list from entry data ──────────────────────────────────────────
-function buildFileList(entries) {
+function render() {
+  const q = $('fileSearch').value.trim().toLowerCase();
+  const list = files.filter(f => f.name.toLowerCase().includes(q))
+    .sort($('fileSort').value === 'name' ? (a, b) => a.name.localeCompare(b.name) : (a, b) => b.entries.length - a.entries.length || a.name.localeCompare(b.name));
+  $('fileList').innerHTML = list.map(f => `<button class="item fileitem ${f.name === open ? 'on' : ''}" data-file="${esc(f.name)}">
+    <code>${esc(f.name)}</code><span class="muted">${num(f.entries.length)}</span></button>`).join('') || `<div class="empty">${t('files.none')}</div>`;
+  const f = files.find(x => x.name === open);
+  $('fileDetail').innerHTML = !f ? `<div class="empty">${t('files.pick')}</div>` : `
+    <h3><code>${esc(f.name)}</code></h3>
+    <p class="muted small">${num(f.entries.length)} ${tn('n.entries', f.entries.length)}</p>
+    ${f.entries.map(e => `<button class="row" data-id="${esc(e.id)}"><span class="grow">
+      <span>${esc(e.description)}</span><br><span class="head" style="margin-top:3px">${typeMark(e.type)}${statusMark(e)}${trust(e.confidence)}<span>${ago(e.timestamp)}</span></span></span></button>`).join('')}`;
+}
+
+export async function showFiles(want) {
   const map = new Map();
-  for (const e of entries) {
-    for (const f of (e.files || [])) {
-      if (!map.has(f)) map.set(f, { file: f, count: 0, entries: [] });
-      const rec = map.get(f);
-      rec.count++;
-      rec.entries.push(e);
-    }
+  for (const e of (await API.get('entries')).filter(isLive)) {
+    for (const f of new Set(e.files || [])) map.set(f, [...(map.get(f) || []), e]);
   }
-  return [...map.values()];
-}
+  files = [...map].map(([name, entries]) => ({ name, entries }));
+  if (want?.file) { open = want.file; $('fileSearch').value = ''; }
+  if (!map.has(open)) open = files.reduce((a, b) => (b.entries.length > (a?.entries.length || 0) ? b : a), null)?.name;
+  render();
+  document.querySelector('#fileList .on')?.scrollIntoView({ block: 'center' });
 
-// ── Render file list ──────────────────────────────────────────────────────────
-function renderFileList(files) {
-  const container = document.getElementById('fileList');
-  if (!files.length) {
-    container.innerHTML = `<div class="empty-state">No files found.</div>`;
-    return;
-  }
-  container.innerHTML = files.map(f => `
-    <div class="file-item" data-file="${escAttr(f.file)}">
-      <span class="file-name" title="${escAttr(f.file)}">${f.file}</span>
-      <span class="file-count">${f.count}</span>
-    </div>
-  `).join('');
-
-  container.querySelectorAll('.file-item').forEach(item => {
-    item.addEventListener('click', () => {
-      container.querySelectorAll('.file-item').forEach(i => i.classList.remove('selected'));
-      item.classList.add('selected');
-      showFileDetail(item.dataset.file);
-    });
-  });
-}
-
-// ── Show file detail panel ────────────────────────────────────────────────────
-async function showFileDetail(filePath) {
-  const detail  = document.getElementById('fileDetail');
-  const content = document.getElementById('fileDetailContent');
-  detail.classList.remove('hidden');
-  content.innerHTML = '<p style="color:var(--muted)">Loading…</p>';
-
-  try {
-    const data = await API.get('file_summary', API.withProject({ file: filePath }));
-    const summary  = data.summary  || '';
-    const entries  = data.entries  || [];
-    const summaryHtml = summary
-      ? `<div style="font-size:13px;color:var(--muted);background:var(--surface2);
-                     border:1px solid var(--border);border-radius:6px;padding:12px;
-                     margin-bottom:14px;white-space:pre-wrap">${summary}</div>`
-      : '';
-
-    const typePill = (t) => `<span class="pill pill-${t}" style="font-size:10px">${(t||'').replace('_',' ')}</span>`;
-    const confPct  = (c) => `${Math.round((c??0.5)*100)}%`;
-
-    const rows = entries.map(e => `
-      <tr>
-        <td>${typePill(e.type)}</td>
-        <td style="font-size:12px">${(e.description||'—').slice(0,80)}</td>
-        <td style="font-size:11px;color:var(--muted)">${confPct(e.confidence)}</td>
-        <td style="font-size:11px;color:var(--muted)">${(e.timestamp||'').slice(0,10)}</td>
-      </tr>
-    `).join('');
-
-    content.innerHTML = `
-      <h4 style="margin-bottom:8px;word-break:break-all;font-size:13px">${filePath}</h4>
-      <p style="font-size:12px;color:var(--muted);margin-bottom:12px">${entries.length} entries</p>
-      ${summaryHtml}
-      <table class="data-table" style="font-size:12px">
-        <thead>
-          <tr><th>Type</th><th>Description</th><th>Conf</th><th>Date</th></tr>
-        </thead>
-        <tbody>${rows}</tbody>
-      </table>
-    `;
-  } catch (err) {
-    content.innerHTML = `<p style="color:var(--error)">Error: ${err.message}</p>`;
-    toast(err.message, 'error');
-  }
-}
-
-// ── Filter and sort ───────────────────────────────────────────────────────────
-function applyFilter() {
-  const q    = document.getElementById('fileSearch').value.trim().toLowerCase();
-  const sort = document.getElementById('fileSortBy').value;
-
-  let result = q ? allFiles.filter(f => f.file.toLowerCase().includes(q)) : [...allFiles];
-  result.sort((a, b) => sort === 'name'
-    ? a.file.localeCompare(b.file)
-    : b.count - a.count);
-
-  renderFileList(result);
-}
-
-// ── Escape attr helper ────────────────────────────────────────────────────────
-function escAttr(s) {
-  return (s || '').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-}
-
-// ── Init ──────────────────────────────────────────────────────────────────────
-export async function initFileBrowser() {
-  try {
-    const entries = await API.get('entries', API.withProject());
-    allFiles = buildFileList(entries).sort((a, b) => b.count - a.count);
-    renderFileList(allFiles);
-  } catch (err) {
-    toast(`File browser error: ${err.message}`, 'error');
-  }
-
-  document.getElementById('fileSearch').addEventListener('input', applyFilter);
-  document.getElementById('fileSortBy').addEventListener('change', applyFilter);
-  document.getElementById('fileDetailClose').addEventListener('click', () => {
-    document.getElementById('fileDetail').classList.add('hidden');
-    document.querySelectorAll('.file-item').forEach(i => i.classList.remove('selected'));
-  });
+  $('fileSearch').oninput = $('fileSort').onchange = render;
+  $('fileList').onclick = e => {
+    const b = e.target.closest('[data-file]');
+    if (!b) return;
+    const y = $('fileList').scrollTop;
+    open = b.dataset.file; render();
+    $('fileList').scrollTop = y; $('fileDetail').scrollTop = 0;
+  };
+  $('fileDetail').onclick = e => { const b = e.target.closest('[data-id]'); if (b) go('entries', { id: b.dataset.id }); };
 }

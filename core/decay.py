@@ -9,14 +9,14 @@ Decay formula
 
 With default parameters:
     HALF_LIFE_DAYS = 60   -- confidence halves every 60 days of silence
-    MIN_CONFIDENCE = 0.40 -- floor: entries never drop below this
+    MIN_CONFIDENCE = 0.25 -- floor: entries never drop below this
 
 Examples (original=0.9):
     0 days  -> 0.900  (no change)
     30 days -> 0.636
     60 days -> 0.450
-    90 days -> 0.318 -> clamped to 0.400
-    180 days -> 0.400 (floor)
+    90 days -> 0.318
+    180 days -> 0.112 -> 0.250 (floor)
 
 Ideal case (fresh entries): age_days == 0 -> factor == 1.0 -> no change.
 
@@ -64,13 +64,13 @@ GRACE_PERIOD_DAYS: float = 7.0
 # DAYS_PER_EVENT of "effective age", capped by the wall-clock age. A project on
 # pause therefore freezes its memory (nothing new was learned that could
 # supersede it), while an actively-developed project ages entries as before.
-# Real-world audit motivating this: fast_acquisition_device decayed to the
+# Real-world audit motivating this: one store decayed to the
 # floor during a 2-month pause, exactly when its memory was most needed.
 DAYS_PER_EVENT: float = 3.0
 
 # Decisions age 4x slower than other entries: a design decision holds until it
 # is explicitly superseded, unlike a bug-fix note that goes stale naturally.
-# Audit finding: all 13 piobmasterpro decisions had sunk to the 0.25 floor.
+# Audit finding: all 13 decisions of one store had sunk to the 0.25 floor.
 DECISION_HALF_LIFE_MULT: float = 4.0
 
 # Every confirmed use of a memory extends its half-life by this fraction:
@@ -126,7 +126,7 @@ def effective_confidence(
     original       : stored confidence value (0.0 - 1.0)
     timestamp      : ISO-8601 string of when the entry was last written
     half_life_days : days until confidence halves (default 60)
-    min_confidence : absolute floor (default 0.40)
+    min_confidence : absolute floor (default 0.25)
     now            : datetime to use as "now" (defaults to UTC now, injectable for tests)
     age_days_override : replace the wall-clock age with an activity-relative
                         age (see activity_age_days); timestamp must still parse
@@ -180,7 +180,7 @@ def entry_effective_confidence(
     # (architectural facts, root causes, environment constraints — knowledge
     # that holds until superseded, whatever type it was recorded under).
     # Audit #3: the most valuable notes in a real store (ARCHITECTURE…,
-    # "is NOT a ScanScore bug", build-env constraints) were sinking to the
+    # "is NOT a bug of ours", build-env constraints) were sinking to the
     # floor within weeks because "note" conflates scratch with gold.
     slow = is_slow(entry)
     if slow and "rejected" not in (entry.get("tags") or []):

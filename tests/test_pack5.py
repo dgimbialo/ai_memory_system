@@ -435,7 +435,7 @@ metadata:
   type: {t}
 ---
 
-Body about CScScore.cpp:12253 and MainFrame/SMusicWindow.cpp.
+Body about ScoreModel.cpp:12253 and MainFrame/MainWindow.cpp.
 """
 
 
@@ -466,7 +466,7 @@ class TestNativeImport:
         by = {e["description"]: e for e in eng.list_memory()}
         rule = by["the user builds in Visual Studio"]
         assert rule["type"] == "rule" and rules.scope_of(rule) == "topic"
-        assert rule["files"] == ["CScScore.cpp", "MainFrame/SMusicWindow.cpp"]
+        assert rule["files"] == ["ScoreModel.cpp", "MainFrame/MainWindow.cpp"]
         assert native_memory.sync(eng, src)["unchanged"] == 2
         (src / "a.md").write_text(NOTE.format(d="the user builds and signs", t="feedback"), encoding="utf-8")
         (src / "b.md").unlink()

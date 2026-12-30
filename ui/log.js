@@ -1,322 +1,116 @@
 /**
- * Real-time log tab — SSE connection to /api/log/stream
- *
- * Lifecycle: init() is called by app.js when the user switches to the log tab
- * (or on first load if it's the active tab). The SSE connection stays open
- * across tab switches so events are never missed.
+ * log.js - what happens in the memory, as it happens.
+ * The past comes from /api/log/entries, new events from the stream /api/log/stream.
  */
-(function () {
-  "use strict";
+import { API, State, go, fail } from './app.js';
+import { t, tn } from './translations.js';
+import { $, esc, num, typeMark } from './common.js';
 
-  // ── state ────────────────────────────────────────────────────────────────────
-  let _es = null;          // EventSource
-  let _rows = [];          // all received events (raw objects)
-  let _filtered = [];      // rows after filter
-  let _paused = false;
-  let _autoScroll = true;
-  let _selectedIdx = null; // index into _filtered
-  let _eventCount = 0;
-  let _retryTimer = null;
-  let _project = "";       // current project (for URL)
-  let _initialized = false;
+const SOURCES = ['hook', 'mcp', 'memory', 'http'];
+const KEEP = 1000;
+let events = [], ids = new Set(), stream = null, retry = null, paused = false, source = '', openId = null, loadedFor = null, clearedAt = '';
+let entries = new Map();     // id -> entry: an event names entries only by id
 
-  // ── DOM refs (resolved lazily) ────────────────────────────────────────────
-  const $ = id => document.getElementById(id);
+const what = e => (e.source === 'http' ? `${e.method} ${e.path}` : t(`act.${e.action}`).replace(/^act\./, ''));
 
-  // ── helpers ──────────────────────────────────────────────────────────────
-  function _fmtTime(ts) {
-    if (!ts) return "";
-    const d = new Date(ts);
-    if (isNaN(d)) return ts.slice(11, 19) || ts;
-    return d.toTimeString().slice(0, 8);
-  }
+function details(e) {
+  const b = e.body || {};
+  if (e.source === 'http') return [e.status, `${num(e.duration_ms)} ms`, b.prompt].filter(Boolean).join(' · ');
+  const known = affected(e), n = (b.affected || []).length;
+  if (known.length === 1) return known[0].description;
+  if (known.length) return `${n} ${tn('n.entries', n)}: ${known.map(x => x.description).join('; ')}`;
+  return b.query || b.reason || '';
+}
+const affected = e => (e.body?.affected || []).map(id => entries.get(id)).filter(Boolean);
 
-  function _sourceBadge(source) {
-    const s = (source || "http").toLowerCase();
-    const cls = s === "mcp" ? "log-badge-mcp" : s === "cli" ? "log-badge-cli" : "log-badge-http";
-    return `<span class="log-badge ${cls}">${s.toUpperCase()}</span>`;
-  }
+function info(e) {
+  const b = e.body || {};
+  return `<div class="more-info">${b.query ? `<p>${esc(b.query)}</p>` : ''}
+    ${affected(e).map(x => `<button class="row" data-entry="${esc(x.id)}">${typeMark(x.type)}<span class="text">${esc(x.description)}</span></button>`).join('')}
+    <details><summary>${esc(b.reason || t('log.details'))}</summary><pre>${esc(JSON.stringify(e, null, 2))}</pre></details></div>`;
+}
 
-  function _statusBadge(status) {
-    const s = String(status || "");
-    let cls = "log-badge-200";
-    if (s.startsWith("4")) cls = "log-badge-400";
-    else if (s.startsWith("5")) cls = "log-badge-500";
-    return `<span class="log-badge ${cls}">${s}</span>`;
-  }
+function add(list) {
+  for (const e of list) if (!ids.has(e.id) && e.ts > clearedAt) { ids.add(e.id); events.push(e); }
+  while (events.length > KEEP) ids.delete(events.shift().id);
+}
 
-  function _methodSpan(method) {
-    const m = (method || "").toUpperCase();
-    const cls = `log-badge-method-${m}`;
-    return `<span class="${cls}">${m}</span>`;
-  }
+function visible() {
+  const q = $('logSearch').value.trim().toLowerCase();
+  return events.filter(e => (!e.project || e.project === State.project) &&
+    (source ? e.source === source : e.source !== 'http') &&      // page requests only on demand
+    (!q || `${what(e)} ${JSON.stringify(e)}`.toLowerCase().includes(q)));
+}
 
-  function _durSpan(ms) {
-    if (ms == null || ms === "") return "";
-    const v = Number(ms).toFixed(0);
-    const cls = Number(ms) > 500 ? "log-dur-slow" : "log-dur-fast";
-    return `<span class="${cls}">${v}</span>`;
-  }
+function time(ts) {
+  const d = new Date(ts), p = n => String(n).padStart(2, '0');
+  const day = d.toDateString() === new Date().toDateString() ? '' : `${p(d.getDate())}.${p(d.getMonth() + 1)} `;
+  return `${day}${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
 
-  function _truncate(str, max) {
-    if (!str) return "";
-    const s = typeof str === "string" ? str : JSON.stringify(str);
-    return s.length > max ? s.slice(0, max) + "…" : s;
-  }
+function render() {
+  $('logSources').innerHTML = ['', ...SOURCES].map(s =>
+    `<button data-src="${s}" class="${s === source ? 'on' : ''}" ${s && `data-tip="${esc(t(`log.srcTip.${s}`))}"`}>${t(`log.${s || 'all'}`)}</button>`).join('');
+  $('logPause').textContent = t(paused ? 'log.resume' : 'log.pause');
+  $('logPause').classList.toggle('on', paused);
+  const list = visible().reverse();
+  $('logRows').innerHTML = !list.length ? `<div class="empty">${t('log.empty')}</div>` :
+    `<div class="line head"><span>${t('log.time')}</span><span>${t('log.source')}</span><span>${t('log.what')}</span><span>${t('log.details')}</span></div>` +
+    list.map(e => `<button class="line ${e.id === openId ? 'on' : ''}" data-id="${esc(e.id)}"><span class="muted">${time(e.ts)}</span>
+      <span class="muted">${t(`log.${e.source}`)}</span><span>${esc(what(e))}</span><span class="muted">${esc(details(e))}</span></button>
+      ${e.id === openId ? info(e) : ''}`).join('');
+}
 
-  // ── filter ───────────────────────────────────────────────────────────────
-  function _applyFilter() {
-    const text   = ($("logSearch")   || {}).value || "";
-    const source = ($("logSourceFilter") || {}).value || "";
-    const method = ($("logMethodFilter") || {}).value || "";
-    const q = text.toLowerCase();
+const refreshEntries = async () => {
+  entries = new Map((await API.get('entries').catch(() => [...entries.values()])).map(e => [e.id, e]));
+  if (State.tab === 'log') render();
+};
 
-    _filtered = _rows.filter(ev => {
-      if (source && (ev.source || "http").toLowerCase() !== source.toLowerCase()) return false;
-      if (method && (ev.method || "").toUpperCase() !== method.toUpperCase()) return false;
-      if (q) {
-        const hay = [ev.path, ev.source, ev.project, ev.method, String(ev.status || ""),
-                     JSON.stringify(ev.body || "")].join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    _renderTable();
-  }
+function state(s) {
+  $('logState').className = `state ${s}`;
+  $('logState').textContent = t(`log.${s}`);
+}
 
-  // ── render ───────────────────────────────────────────────────────────────
-  function _renderTable() {
-    const tbody = $("logBody");
-    const empty = $("logEmpty");
-    if (!tbody) return;
+function connect() {
+  clearTimeout(retry);
+  stream?.close();
+  state('connecting');
+  stream = new EventSource('/api/log/stream');
+  stream.onopen = () => state('connected');
+  stream.onmessage = m => {
+    if (paused) return;
+    const e = JSON.parse(m.data);
+    add([e]);
+    if (e.project === State.project && e.body?.affected?.some(id => !entries.has(id))) refreshEntries();
+    if (State.tab === 'log') render();
+  };
+  stream.onerror = () => { state('disconnected'); stream.close(); stream = null; retry = setTimeout(connect, 4000); };
+}
 
-    if (_filtered.length === 0) {
-      tbody.innerHTML = "";
-      if (empty) empty.style.display = "";
-      return;
-    }
-    if (empty) empty.style.display = "none";
+export async function showLog() {
+  if (loadedFor !== State.project) { events = []; ids = new Set(); openId = null; clearedAt = ''; loadedFor = State.project; }
+  if (!stream) connect(); else state(stream.readyState === EventSource.OPEN ? 'connected' : 'connecting');
+  const [past, list] = await Promise.all([API.get('log/entries', { limit: 300 }), API.get('entries')]);
+  entries = new Map(list.map(e => [e.id, e]));
+  add(past);
+  events.sort((a, b) => (a.ts < b.ts ? -1 : 1));
+  render();
 
-    const frag = document.createDocumentFragment();
-    _filtered.forEach((ev, idx) => {
-      const tr = document.createElement("tr");
-      if (idx === _selectedIdx) tr.classList.add("log-row-selected");
-
-      const bodyPreview = _truncate(
-        typeof ev.body === "object" ? JSON.stringify(ev.body) : (ev.body || ""), 80
-      );
-
-      tr.innerHTML = `
-        <td class="log-col-time">${_fmtTime(ev.ts)}</td>
-        <td class="log-col-source">${_sourceBadge(ev.source)}</td>
-        <td class="log-col-method">${_methodSpan(ev.method)}</td>
-        <td class="log-col-path" title="${(ev.path || "").replace(/"/g, "&quot;")}">${_truncate(ev.path, 50)}</td>
-        <td class="log-col-project">${_truncate(ev.project, 20)}</td>
-        <td class="log-col-status">${_statusBadge(ev.status)}</td>
-        <td class="log-col-dur">${_durSpan(ev.duration_ms)}</td>
-        <td class="log-col-body">${bodyPreview}</td>
-      `;
-      tr.addEventListener("click", () => _selectRow(idx));
-      frag.appendChild(tr);
-    });
-
-    tbody.innerHTML = "";
-    tbody.appendChild(frag);
-
-    _updateCounter();
-    if (_autoScroll) {
-      const wrap = $("logTableWrap");
-      if (wrap) wrap.scrollTop = wrap.scrollHeight;
-    }
-  }
-
-  function _selectRow(idx) {
-    _selectedIdx = idx;
-    _renderTable();
-    _openDrawer(_filtered[idx]);
-  }
-
-  function _openDrawer(ev) {
-    const drawer = $("logDetailDrawer");
-    const title  = $("logDetailTitle");
-    const pre    = $("logDetailBody");
-    if (!drawer || !pre) return;
-    drawer.classList.remove("hidden");
-    if (title) title.textContent = `${_fmtTime(ev.ts)}  ${ev.source || "http"} › ${ev.path || ""}`;
-    pre.textContent = JSON.stringify(ev, null, 2);
-  }
-
-  function _updateCounter() {
-    const el = $("logCounter");
-    if (el) el.textContent = `${_eventCount} event${_eventCount !== 1 ? "s" : ""}  (${_filtered.length} shown)`;
-  }
-
-  // ── SSE connection ───────────────────────────────────────────────────────
-  function _setStatus(state) {
-    const dot  = $("logDot");
-    const text = $("logStatusText");
-    if (!dot) return;
-    dot.className = "log-dot " + state;
-    const labels = { connected: "Connected", disconnected: "Disconnected", connecting: "Connecting…" };
-    if (text) text.textContent = labels[state] || state;
-  }
-
-  function _streamUrl() {
-    const project = _project || (window.currentProject) || "";
-    const base = window.location.origin || "http://127.0.0.1:5001";
-    const url = new URL("/api/log/stream", base);
-    if (project) url.searchParams.set("project", project);
-    return url.toString();
-  }
-
-  function _historyUrl() {
-    const project = _project || (window.currentProject) || "";
-    const base = window.location.origin || "http://127.0.0.1:5001";
-    const url = new URL("/api/log/entries", base);
-    if (project) url.searchParams.set("project", project);
-    return url.toString();
-  }
-
-  function _loadHistory() {
-    fetch(_historyUrl())
-      .then(r => r.ok ? r.json() : [])
-      .then(events => {
-        if (!Array.isArray(events)) return;
-        events.forEach(ev => {
-          _rows.push(ev);
-          _eventCount++;
-        });
-        _applyFilter();
-      })
-      .catch(() => {});
-  }
-
-  function _connect() {
-    if (_es) { _es.close(); _es = null; }
-    clearTimeout(_retryTimer);
-    _setStatus("connecting");
-
-    _loadHistory();
-
-    const es = new EventSource(_streamUrl());
-    _es = es;
-
-    es.onopen = () => {
-      _setStatus("connected");
-    };
-
-    es.addEventListener("log", e => {
-      if (_paused) return;
-      try {
-        const ev = JSON.parse(e.data);
-        _rows.push(ev);
-        _eventCount++;
-        _applyFilter();
-      } catch (_) {}
-    });
-
-    es.addEventListener("ping", () => {}); // keepalive, ignore
-
-    es.onerror = () => {
-      _setStatus("disconnected");
-      es.close();
-      _es = null;
-      _retryTimer = setTimeout(_connect, 4000);
-    };
-  }
-
-  // ── init ─────────────────────────────────────────────────────────────────
-  function init(project) {
-    if (project !== undefined) _project = project;
-
-    if (!_initialized) {
-      _initialized = true;
-      _bindEvents();
-    }
-
-    // (Re)connect if project changed or connection dropped
-    const needReconnect = !_es || _es.readyState === EventSource.CLOSED;
-    if (needReconnect) _connect();
-  }
-
-  function _bindEvents() {
-    // Filter inputs
-    const search = $("logSearch");
-    if (search) search.addEventListener("input", _applyFilter);
-
-    const srcFilter = $("logSourceFilter");
-    if (srcFilter) srcFilter.addEventListener("change", _applyFilter);
-
-    const methodFilter = $("logMethodFilter");
-    if (methodFilter) methodFilter.addEventListener("change", _applyFilter);
-
-    // Pause toggle
-    const pause = $("logPause");
-    if (pause) pause.addEventListener("change", () => { _paused = pause.checked; });
-
-    // Auto-scroll toggle
-    const as = $("logAutoScroll");
-    if (as) as.addEventListener("change", () => { _autoScroll = as.checked; });
-
-    // Clear
-    const clear = $("logClear");
-    if (clear) clear.addEventListener("click", () => {
-      _rows = [];
-      _filtered = [];
-      _eventCount = 0;
-      _selectedIdx = null;
-      const tbody = $("logBody");
-      if (tbody) tbody.innerHTML = "";
-      const empty = $("logEmpty");
-      if (empty) empty.style.display = "";
-      const drawer = $("logDetailDrawer");
-      if (drawer) drawer.classList.add("hidden");
-      _updateCounter();
-    });
-
-    // Export
-    const exp = $("logExport");
-    if (exp) exp.addEventListener("click", () => {
-      const data = JSON.stringify(_rows, null, 2);
-      const blob = new Blob([data], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `memory-log-${new Date().toISOString().slice(0,19).replace(/:/g,"-")}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    });
-
-    // Drawer close
-    const drawerClose = $("logDetailClose");
-    if (drawerClose) drawerClose.addEventListener("click", () => {
-      const drawer = $("logDetailDrawer");
-      if (drawer) drawer.classList.add("hidden");
-      _selectedIdx = null;
-      _renderTable();
-    });
-
-    // Keyboard: Escape closes drawer
-    document.addEventListener("keydown", e => {
-      if (e.key === "Escape") {
-        const drawer = $("logDetailDrawer");
-        if (drawer && !drawer.classList.contains("hidden")) {
-          drawer.classList.add("hidden");
-          _selectedIdx = null;
-          _renderTable();
-        }
-      }
-    });
-  }
-
-  // ── public API (called by app.js tab switching) ───────────────────────────
-  window.LogTab = { init };
-
-  // Auto-init if log tab is already active on load
-  document.addEventListener("DOMContentLoaded", () => {
-    const logPane = document.getElementById("tab-log");
-    if (logPane && !logPane.classList.contains("hidden")) {
-      init();
-    }
-  });
-})();
+  $('logSources').onclick = e => { const b = e.target.closest('button'); if (b) { source = b.dataset.src; render(); } };
+  $('logSearch').oninput = render;
+  $('logPause').onclick = () => { paused = !paused; render(); if (!paused) showLog().catch(fail); };
+  $('logClear').onclick = () => { clearedAt = events.at(-1)?.ts || ''; events = []; ids = new Set(); render(); };
+  $('logRows').onclick = e => {
+    const entry = e.target.closest('[data-entry]')?.dataset.entry;
+    if (entry) { go('entries', { id: entry }); return; }
+    const id = e.target.closest('button.line')?.dataset.id;
+    if (id) { openId = openId === id ? null : id; const y = $('logRows').scrollTop; render(); $('logRows').scrollTop = y; }
+  };
+  $('logExport').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(visible(), null, 2)], { type: 'application/json' }));
+    a.download = `memory-log-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+}

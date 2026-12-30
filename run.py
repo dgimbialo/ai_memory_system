@@ -499,8 +499,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Days until confidence halves (default: 60)",
     )
     dc.add_argument(
-        "--min-confidence", dest="min_confidence", type=float, default=0.40,
-        help="Confidence floor: entries never decay below this (default: 0.40)",
+        "--min-confidence", dest="min_confidence", type=float, default=0.25,
+        help="Confidence floor: entries never decay below this (default: 0.25)",
     )
     dc.set_defaults(func=cmd_decay)
 
