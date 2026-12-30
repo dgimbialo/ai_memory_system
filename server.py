@@ -54,7 +54,7 @@ for _s in (sys.stdout, sys.stderr):
 UI_DIR = ROOT / "ui"
 DATA_DIR = ROOT / "data"
 
-from core import translate  # noqa: E402
+from core import nearness, translate  # noqa: E402
 from core.decay import MIN_CONFIDENCE  # noqa: E402
 from core.engine import MemoryEngine  # noqa: E402
 from core.storage import has_store, store_entry_count, tail_events  # noqa: E402
@@ -905,6 +905,7 @@ def _start_daemon_services(port: int) -> None:
         try:
             with _EMBED_LOCK:
                 embeddings.encode_raw(embeddings.RET_MODEL, ["warm up"])
+                nearness._generic_centre()
                 embeddings.encode_raw(embeddings.SIM_MODEL, ["warm up"])
         except Exception:
             pass

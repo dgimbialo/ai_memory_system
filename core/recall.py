@@ -9,7 +9,8 @@ Selection rules (calibrated on a real 419-entry store, audit #4):
   Shown in full, up to 3.
 * **related** - semantic-only neighbours, used when the prompt carries enough
   content (4+ terms) but shares no vocabulary with the store: Ukrainian prompts
-  against English entries. Only above ``MIN_SEM``, one line each.
+  against English entries. Only above ``nearness.MIN_NEAR`` (small stores:
+  ``MIN_SEM``), one line each.
 * Nothing is repeated within a session, and a per-project rate limit stops an
   automated loop from re-reading the same memories all day (one project logged
   2898 recalls in a month, 1599 of them the identical result set).
@@ -44,6 +45,7 @@ MIN_MATCHED = 2
 # (relevant prompts scored 10-19, chit-chat matched at most one term).
 MIN_BM25_PER_LOG_N = 1.0
 MIN_TERMS_FOR_SEMANTIC = 4
+# Only for stores too small for core/nearness.py, which replaced this threshold:
 # e5 cosine under which a semantic neighbour is only noise. Measured on 930
 # entries with 16 Ukrainian prompts: topical ones scored 0.839-0.850 (one
 # 0.827), generic ones ("commit and push", "go on") 0.80-0.829 (one 0.837).
@@ -97,7 +99,8 @@ def _line(e: Dict[str, Any], full: bool, current_branch: str = "") -> List[str]:
 
 
 def select(entries: List[Dict[str, Any]], prompt: str, semantic: bool,
-           seen: Optional[set] = None, hidden: Optional[set] = None) -> Dict[str, List[Dict[str, Any]]]:
+           seen: Optional[set] = None, hidden: Optional[set] = None,
+           centre: Any = None) -> Dict[str, List[Dict[str, Any]]]:
     """Return {'strong': [...], 'related': [...], 'rules': [...], 'order': [ids]}."""
     from .rules import is_rule
     from .search import rank, tokenize
@@ -130,6 +133,10 @@ def select(entries: List[Dict[str, Any]], prompt: str, semantic: bool,
         by_task.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
         by_task = by_task[:MAX_STRONG]
     r = rank(live, prompt, semantic=semantic)
+    topical = semantic and len(terms) >= MIN_TERMS_FOR_SEMANTIC
+    from . import nearness
+    near = nearness.nearness(live, prompt, centre) if topical else None
+    close, floor = (near, nearness.MIN_NEAR) if near else ([x["sem"] for x in r], MIN_SEM)
     order = sorted(range(len(live)),
                    key=lambda i: (r[i]["relevance"], live[i].get("timestamp") or ""), reverse=True)
     min_bm25 = MIN_BM25_PER_LOG_N * math.log(1 + len(live))
@@ -140,13 +147,13 @@ def select(entries: List[Dict[str, Any]], prompt: str, semantic: bool,
         if r[i]["matched"] >= MIN_MATCHED and r[i]["bm25"] >= min_bm25:
             if len(strong) < MAX_STRONG:
                 strong.append(live[i])
-    if semantic and len(terms) >= MIN_TERMS_FOR_SEMANTIC and len(strong) < MAX_RELATED:
+    if topical and len(strong) < MAX_RELATED:
         picked = {e.get("id") for e in strong}
-        by_sem = sorted(range(len(live)), key=lambda i: r[i]["sem"], reverse=True)
+        by_sem = sorted(range(len(live)), key=lambda i: close[i], reverse=True)
         for i in by_sem:
             if len(strong) + len(related) >= MAX_RELATED:
                 break
-            if r[i]["sem"] < MIN_SEM:
+            if close[i] < floor:
                 break
             if live[i].get("id") in seen or live[i].get("id") in picked:
                 continue
@@ -162,9 +169,7 @@ def select(entries: List[Dict[str, Any]], prompt: str, semantic: bool,
         if not is_rule(e) or e.get("id") in seen or e.get("id") in picked:
             continue
         lexical = r[i]["matched"] >= MIN_MATCHED and r[i]["bm25"] >= min_bm25
-        near = (semantic and len(terms) >= MIN_TERMS_FOR_SEMANTIC and pos < RULE_POOL
-                and r[i]["sem"] >= MIN_SEM)
-        if lexical or near:
+        if lexical or (topical and pos < RULE_POOL and close[i] >= floor):
             rules.append(e)
     top = [live[i].get("id") for i in order[:RANK_KEPT] if r[i]["relevance"] > 0]
     return {"strong": strong, "related": related, "rules": rules, "order": top}
@@ -199,13 +204,19 @@ def recall_for_prompt(data_dir: Path, project: Optional[str], prompt: str,
     entries = st.read("memory.json", [])
     if not isinstance(entries, list) or not entries:
         return ""
+    from . import nearness
     from .rules import short_text
+    from .search import tokenize
     from .verify import load as load_verdict
+    topical = semantic and len(set(tokenize(prompt))) >= MIN_TERMS_FOR_SEMANTIC
     picked = select(entries, prompt, semantic, st.seen_in_session(session_id),
-                    hidden=set(load_verdict(st).get("gone") or {}))
+                    hidden=set(load_verdict(st).get("gone") or {}),
+                    centre=nearness.prompt_centre(st) if topical else None)
     strong, related, rules = picked["strong"], picked["related"], picked["rules"]
     try:
         _remember_order(st, session_id, picked["order"])
+        if topical:
+            nearness.learn(st, prompt)
     except Exception:
         pass
     if not strong and not related and not rules:

@@ -292,7 +292,7 @@ Without `--project` the shared store in `data/` is used.
 
 **Memory daemon.** `server.py` is the dashboard and the background daemon, started by the hooks when needed. It keeps the models warm, answers per-prompt recall, and in the background encodes new entries, verifies entries against the code and imports Claude Code's notes. Without it the clients work on their own, only slower.
 
-**Search.** Keyword search (BM25 over symbols, description and body) is combined with a multilingual model (`multilingual-e5-small`), so a Ukrainian prompt finds English entries. A second model (`all-MiniLM-L6-v2`) is used for duplicates and conflicts. Vectors are cached in `data/embeddings.db`; fallback vectors are never stored there.
+**Search.** Keyword search (BM25 over symbols, description and body) is combined with a multilingual model (`multilingual-e5-small`), so a Ukrainian prompt finds English entries. What all prompts and all entries of a project have in common is subtracted before they are compared: on 149 real prompts this gave a helpful hint to 64 instead of 35. The average prompt is learned per project; only numbers are kept, no text. A second model (`all-MiniLM-L6-v2`) is used for duplicates and conflicts. Vectors are cached in `data/embeddings.db`; fallback vectors are never stored there.
 
 **Knowledge layer**
 
@@ -428,6 +428,7 @@ ai_memory_system/
 │   ├── verify.py             # entries against the code
 │   ├── native_memory.py      # import of Claude Code's notes
 │   ├── translate.py          # entries in Ukrainian, by the agent
+│   ├── nearness.py           # how close an entry is to a prompt
 │   ├── usefulness.py         # what was shown and used
 │   ├── conflict.py, conflict_resolver.py, revert_detector.py
 │   ├── decay.py, deduplicator.py, updater.py, lint.py
@@ -437,7 +438,7 @@ ai_memory_system/
 ├── ui/                       # dashboard: plain HTML, CSS and JavaScript
 ├── docs/                     # screenshots, INTEGRATION.md
 ├── templates/                # Copilot instructions template
-├── tests/                    # 279 tests: python -m pytest tests
+├── tests/                    # 284 tests: python -m pytest tests
 ├── data/                     # your memory; not in git
 │   ├── connected_projects.json
 │   ├── embeddings.db
