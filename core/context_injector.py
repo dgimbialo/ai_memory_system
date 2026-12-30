@@ -314,7 +314,8 @@ def _read_hook_input(timeout: float = 2.0) -> dict:
 
     def _reader() -> None:
         try:
-            box["raw"] = sys.stdin.read()
+            from core.hook_gate import read_stdin
+            box["raw"] = read_stdin()
         except Exception:
             box["raw"] = ""
 

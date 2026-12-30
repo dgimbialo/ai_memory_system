@@ -68,7 +68,8 @@ _BULK_DELETE_SHARE = 0.5
 
 
 def _dumps(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False)
+    # a lone half of a character cannot be stored: better a '?' than a lost entry
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
 
 
 class Storage:

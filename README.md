@@ -437,7 +437,7 @@ ai_memory_system/
 ├── ui/                       # dashboard: plain HTML, CSS and JavaScript
 ├── docs/                     # screenshots, INTEGRATION.md
 ├── templates/                # Copilot instructions template
-├── tests/                    # 270 tests: python -m pytest tests
+├── tests/                    # 279 tests: python -m pytest tests
 ├── data/                     # your memory; not in git
 │   ├── connected_projects.json
 │   ├── embeddings.db

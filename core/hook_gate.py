@@ -11,7 +11,15 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Mapping, Optional
+
+
+def read_stdin() -> str:
+    """The hook JSON. The agent sends UTF-8, but Windows opens stdin in the code
+    page of the system: a Ukrainian prompt read that way is garbage."""
+    raw = getattr(sys.stdin, "buffer", None)
+    return raw.read().decode("utf-8-sig", "replace") if raw is not None else sys.stdin.read()
 
 
 def skip_reason(env: Optional[Mapping[str, str]] = None) -> str:

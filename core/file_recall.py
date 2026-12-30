@@ -238,7 +238,7 @@ def recall_for_tool(data_dir: Path, data: Dict[str, Any], root: str = "") -> str
 
 
 def main() -> None:
-    from core.hook_gate import skip_reason
+    from core.hook_gate import read_stdin, skip_reason
     if skip_reason():
         return
     try:
@@ -247,7 +247,7 @@ def main() -> None:
         pass
     argv = sys.argv[1:]
     project = argv[argv.index("--project") + 1] if "--project" in argv[:-1] else ""
-    data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
+    data = json.loads(read_stdin() or "{}")
     if not project or not isinstance(data, dict):
         return
     slug = project.strip().lower().replace(" ", "_")

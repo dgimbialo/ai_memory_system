@@ -51,7 +51,7 @@ def _score(entry: dict, q: set) -> tuple:
 
 
 def main() -> None:
-    from core.hook_gate import skip_reason
+    from core.hook_gate import read_stdin, skip_reason
     if skip_reason():
         sys.exit(0)
     for _s in (sys.stdout, sys.stderr):
@@ -67,7 +67,7 @@ def main() -> None:
             project = argv[i + 1]
 
     try:
-        data = json.loads(sys.stdin.read() or "{}")
+        data = json.loads(read_stdin() or "{}")
     except (json.JSONDecodeError, OSError):
         sys.exit(0)
     prompt = str(data.get("prompt") or "")

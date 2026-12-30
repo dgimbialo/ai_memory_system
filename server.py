@@ -758,7 +758,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
             while True:
                 try:
                     data = q.get(timeout=25)  # increased timeout
-                    self.wfile.write(("data: " + data + "\n\n").encode("utf-8"))
+                    self.wfile.write(("data: " + data + "\n\n").encode("utf-8", "replace"))
                     self.wfile.flush()
                 except _queue.Empty:
                     # Keepalive comment to prevent proxy timeouts
@@ -807,7 +807,7 @@ class MemoryHandler(BaseHTTPRequestHandler):
         return vals[0] if vals else default
 
     def _json(self, data, status: int = 200):
-        body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8", "replace")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -828,7 +828,10 @@ class MemoryHandler(BaseHTTPRequestHandler):
             if length == 0:
                 return {}
             raw = self.rfile.read(length).decode("utf-8")
-            return json.loads(raw)
+            # Half characters (a lone \udc8f) can be neither stored nor sent: one of
+            # them in the log ring made the whole Live log fail.
+            return json.loads(json.dumps(json.loads(raw), ensure_ascii=False)
+                              .encode("utf-8", "replace"))
         except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
             return {}
 

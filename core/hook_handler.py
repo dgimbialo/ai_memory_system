@@ -28,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core.hook_gate import read_stdin  # noqa: E402
+
 DATA_DIR = ROOT / "data"
 
 # File tools that modify the workspace (Copilot / VS Code agent tools)
@@ -245,7 +247,7 @@ def _run(tool_name: str, tool_input: dict, tool_response: dict) -> None:
 
 def main() -> None:
     try:
-        raw = sys.stdin.read()
+        raw = read_stdin()
         data = json.loads(raw) if raw.strip() else {}
     except (json.JSONDecodeError, OSError):
         _ok()
